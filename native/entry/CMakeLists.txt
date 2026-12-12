@@ -53,5 +53,5 @@ target_link_libraries(colmap_web colmap_wasm)
 set_target_properties(colmap_web PROPERTIES OUTPUT_NAME colmap SUFFIX ".mjs")
 target_link_options(colmap_web PRIVATE -sMODULARIZE=1 -sEXPORT_ES6=1 -sENVIRONMENT=worker
   -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=4GB -sSTACK_SIZE=8MB -fexceptions -sFILESYSTEM=0
-  -sEXPORTED_FUNCTIONS=_malloc,_free,_cw_error,_cw_extract,_cw_keypoints,_cw_descriptors,_cw_map_begin,_cw_map_image,_cw_map_matches,_cw_map_run,_cw_verify,_cw_ver_d,_cw_ver_d_size,_cw_ver_u,_cw_ver_u_size,_cw_map_geometries,_cw_res_camera,_cw_res_camera_model,_cw_res_camera_num_params,_cw_res_poses,_cw_res_num_points,_cw_res_points,_cw_res_tracks_size,_cw_res_tracks,_cw_map_end
+  -sEXPORTED_FUNCTIONS=_malloc,_free,_cw_error,_cw_extract,_cw_keypoints,_cw_descriptors,_cw_map_begin,_cw_map_image,_cw_map_matches,_cw_map_run,_cw_verify,_cw_ver_d,_cw_ver_d_size,_cw_ver_u,_cw_ver_u_size,_cw_map_geometries,_cw_map_calibrate,_cw_cal_pairs,_cw_cal_camera,_cw_cal_camera_size,_cw_res_camera,_cw_res_camera_model,_cw_res_camera_num_params,_cw_res_poses,_cw_res_num_points,_cw_res_points,_cw_res_tracks_size,_cw_res_tracks,_cw_map_end
   -sEXPORTED_RUNTIME_METHODS=HEAPU8,HEAPF32,HEAPF64,HEAP32,HEAPU32,UTF8ToString,stringToNewUTF8)

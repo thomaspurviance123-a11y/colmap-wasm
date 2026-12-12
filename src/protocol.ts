@@ -15,6 +15,18 @@ export type WorkerRequest =
       seed: number;
       /** Two-view geometries verified in parallel (`verify`); then the mapper skips its own verification. */
       geometries?: VerifiedMessage[];
+      /**
+       * Stop after the view-graph calibration and answer `calibrated`; the
+       * relative poses are then re-estimated in parallel (`verify` with
+       * `camera`) and the worker continues with `mapRun`.
+       */
+      calibrateOnly?: boolean;
+    }
+  | {
+      kind: "mapRun";
+      seed: number;
+      /** Re-estimated two-view geometries of the `calibrated` pairs. */
+      relativePoses: VerifiedMessage[];
     }
   | {
       kind: "verify";
@@ -27,7 +39,18 @@ export type WorkerRequest =
       /** Pairs with `a`/`b` as positions in `keypoints`. */
       matches: PairMatches[];
       seed: number;
+      /** The calibrated camera (`calibrated.camera`): re-estimate relative poses instead of verifying. */
+      camera?: Float64Array;
     };
+
+/** The view-graph calibration is done; these pairs need their relative poses re-estimated. */
+export interface CalibratedMessage {
+  kind: "calibrated";
+  /** Input indices a, b per pair. */
+  pairs: Uint32Array;
+  /** The calibrated camera (see native/entry/web.cc, PutCamera). */
+  camera: Float64Array;
+}
 
 /** Two-view geometries of some pairs (see native/entry/web.cc for the layout). */
 export interface VerifiedMessage {
@@ -67,4 +90,4 @@ export interface PreviewMessage {
   points: Float32Array;
 }
 
-export type WorkerMessage = FeaturesMessage | MapMessage | VerifiedMessage | PreviewMessage | { kind: "log"; text: string } | { kind: "error"; text: string };
+export type WorkerMessage = FeaturesMessage | MapMessage | VerifiedMessage | CalibratedMessage | PreviewMessage | { kind: "log"; text: string } | { kind: "error"; text: string };

@@ -4,7 +4,7 @@
 
 import createModule from "../wasm/colmap.mjs";
 import type { ColmapModule } from "../wasm/colmap.mjs";
-import type { FeaturesMessage, MapMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
+import type { CalibratedMessage, FeaturesMessage, MapMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 
 /** COLMAP's default SIFT max image size (`FeatureExtractionOptions::EffMaxImageSize`). */
 const MAX_IMAGE_SIZE = 3200;
@@ -128,9 +128,9 @@ function verify(m: ColmapModule, req: Extract<WorkerRequest, { kind: "verify" }>
       flat[at + 1] = pm.ib[k];
     }
   }
-  const ptrs = [heap(m, kp), heap(m, offsets), heap(m, pairs), heap(m, flat)];
+  const ptrs = [heap(m, kp), heap(m, offsets), heap(m, pairs), heap(m, flat), heap(m, req.camera ?? new Float64Array(0))];
   try {
-    check(m, m._cw_verify(req.width, req.height, req.model, ptrs[0], ptrs[1], req.keypoints.length, ptrs[2], req.matches.length, ptrs[3], req.seed));
+    check(m, m._cw_verify(req.width, req.height, req.model, ptrs[0], ptrs[1], req.keypoints.length, ptrs[2], req.matches.length, ptrs[3], req.seed, ptrs[4], req.camera?.length ?? 0));
     return {
       kind: "verified",
       d: m.HEAPF64.slice(m._cw_ver_d() / 8, m._cw_ver_d() / 8 + m._cw_ver_d_size()),
@@ -141,8 +141,21 @@ function verify(m: ColmapModule, req: Extract<WorkerRequest, { kind: "verify" }>
   }
 }
 
-function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): MapMessage {
+function writeGeometries(m: ColmapModule, list: VerifiedMessage[], update: boolean) {
+  for (const g of list) {
+    const d = heap(m, g.d), u = heap(m, g.u);
+    try {
+      check(m, m._cw_map_geometries(d, g.d.length, u, update ? 1 : 0));
+    } finally {
+      m._free(d);
+      m._free(u);
+    }
+  }
+}
+
+function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): MapMessage | CalibratedMessage {
   forwardLogs = true;
+  let keep = false;
   check(m, m._cw_map_begin(req.width, req.height, req.model));
   try {
     req.names.forEach((name, i) => {
@@ -172,32 +185,54 @@ function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): Map
         m._free(ptr);
       }
     }
-    for (const g of req.geometries ?? []) {
-      const d = heap(m, g.d), u = heap(m, g.u);
-      try {
-        check(m, m._cw_map_geometries(d, g.d.length, u));
-      } finally {
-        m._free(d);
-        m._free(u);
-      }
+    writeGeometries(m, req.geometries ?? [], false);
+    if (req.calibrateOnly) {
+      const n = check(m, m._cw_map_calibrate(req.seed));
+      keep = true;
+      return {
+        kind: "calibrated",
+        pairs: m.HEAPU32.slice(m._cw_cal_pairs() / 4, m._cw_cal_pairs() / 4 + 2 * n),
+        camera: m.HEAPF64.slice(m._cw_cal_camera() / 8, m._cw_cal_camera() / 8 + m._cw_cal_camera_size()),
+      };
     }
-    const registered = check(m, m._cw_map_run(req.seed));
-    post({ kind: "log", text: `wasm memory: ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB` });
-    const nPts = m._cw_res_num_points();
-    return {
-      kind: "model",
-      registered,
-      cameraModel: m._cw_res_camera_model(),
-      camera: m.HEAPF64.slice(m._cw_res_camera() / 8, m._cw_res_camera() / 8 + m._cw_res_camera_num_params()),
-      poses: m.HEAPF64.slice(m._cw_res_poses() / 8, m._cw_res_poses() / 8 + 13 * req.names.length),
-      points: m.HEAPF64.slice(m._cw_res_points() / 8, m._cw_res_points() / 8 + 4 * nPts),
-      tracks: m.HEAP32.slice(m._cw_res_tracks() / 4, m._cw_res_tracks() / 4 + m._cw_res_tracks_size()),
-    };
+    return run(m, req.seed, req.names.length);
+  } finally {
+    if (!keep) {
+      m._cw_map_end();
+      forwardLogs = false;
+    }
+  }
+}
+
+/** The global mapper on the database `map` left (after `calibrateOnly`). */
+function mapRun(m: ColmapModule, req: Extract<WorkerRequest, { kind: "mapRun" }>, numImages: number): MapMessage {
+  forwardLogs = true;
+  try {
+    writeGeometries(m, req.relativePoses, true);
+    return run(m, req.seed, numImages);
   } finally {
     m._cw_map_end();
     forwardLogs = false;
   }
 }
+
+function run(m: ColmapModule, seed: number, numImages: number): MapMessage {
+  const registered = check(m, m._cw_map_run(seed));
+  post({ kind: "log", text: `wasm memory: ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB` });
+  const nPts = m._cw_res_num_points();
+  return {
+    kind: "model",
+    registered,
+    cameraModel: m._cw_res_camera_model(),
+    camera: m.HEAPF64.slice(m._cw_res_camera() / 8, m._cw_res_camera() / 8 + m._cw_res_camera_num_params()),
+    poses: m.HEAPF64.slice(m._cw_res_poses() / 8, m._cw_res_poses() / 8 + 13 * numImages),
+    points: m.HEAPF64.slice(m._cw_res_points() / 8, m._cw_res_points() / 8 + 4 * nPts),
+    tracks: m.HEAP32.slice(m._cw_res_tracks() / 4, m._cw_res_tracks() / 4 + m._cw_res_tracks_size()),
+  };
+}
+
+const postModel = (r: MapMessage) => post(r, [r.camera.buffer, r.poses.buffer, r.points.buffer, r.tracks.buffer]);
+let mapImages = 0;
 
 self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
   try {
@@ -209,9 +244,13 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
     } else if (req.kind === "verify") {
       const r = verify(m, req);
       post(r, [r.d.buffer, r.u.buffer]);
-    } else {
+    } else if (req.kind === "map") {
+      mapImages = req.names.length;
       const r = map(m, req);
-      post(r, [r.camera.buffer, r.poses.buffer, r.points.buffer, r.tracks.buffer]);
+      if (r.kind === "calibrated") post(r, [r.pairs.buffer, r.camera.buffer]);
+      else postModel(r);
+    } else {
+      postModel(mapRun(m, req, mapImages));
     }
   } catch (e) {
     post({ kind: "error", text: describe(e) });

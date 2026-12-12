@@ -3,7 +3,7 @@
 // global mapper in a worker.
 
 import { exhaustivePairs } from "./pairs.ts";
-import type { FeaturesMessage, MapMessage, PreviewMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
+import type { CalibratedMessage, FeaturesMessage, MapMessage, PreviewMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 import { SiftMatcher } from "./sift-matcher.ts";
 import { CAMERA_MODEL_IDS } from "./types.ts";
 import type { CameraModel, Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
@@ -125,12 +125,15 @@ function posesToImages(names: string[], poses: Float64Array): Reconstruction["im
 }
 
 /**
- * COLMAP's geometric verification of every pair, spread over workers (each
- * gets a share of the pairs and only the keypoints those pairs use). Same
- * camera and seed as the mapper's own verification, so the result is the
- * same, only faster. Returns undefined with one worker (the mapper verifies).
+ * COLMAP's geometric verification of every pair (or, with the calibrated
+ * `camera`, the view-graph calibration's relative-pose re-estimation), spread
+ * over workers: each gets a share of the pairs and only the keypoints those
+ * pairs use. Same camera and seed as COLMAP's own sequential run, so the
+ * result is the same, only faster. Verification returns undefined with one
+ * worker (the mapper verifies itself).
  */
-async function verifyParallel(
+async function pairsParallel(
+  label: string,
   width: number,
   height: number,
   model: number,
@@ -138,9 +141,10 @@ async function verifyParallel(
   matches: PairMatches[],
   seed: number,
   options: MapOptions,
+  camera?: Float64Array,
 ): Promise<VerifiedMessage[] | undefined> {
   const n = Math.max(1, Math.min(options.workers ?? defaultWorkers(), Math.ceil(matches.length / 50)));
-  if (n < 2) return undefined;
+  if (n < 2 && !camera) return undefined;
   // Small chunks keep the workers evenly busy; neighbouring pairs share images.
   const size = Math.max(20, Math.ceil(matches.length / (n * 8)));
   const chunks: PairMatches[][] = [];
@@ -148,7 +152,7 @@ async function verifyParallel(
   const workers = Array.from({ length: n }, newWorker);
   const results: VerifiedMessage[] = new Array(chunks.length);
   let next = 0, done = 0;
-  options.onLog?.(`[colmap] geometric verification on ${n} workers`);
+  options.onLog?.(`[colmap] ${label} on ${n} worker${n > 1 ? "s" : ""}`);
   const t0 = performance.now();
   try {
     await Promise.all(
@@ -169,19 +173,19 @@ async function verifyParallel(
           const pairs = chunks[c].map((pm) => ({ ...pm, a: at(pm.a), b: at(pm.b) }));
           results[c] = await request<VerifiedMessage>(
             w,
-            { kind: "verify", width, height, model, keypoints: index.map((i) => features[i].keypoints), index, matches: pairs, seed },
+            { kind: "verify", width, height, model, keypoints: index.map((i) => features[i].keypoints), index, matches: pairs, seed, camera },
             undefined,
             options.signal,
           );
           done += chunks[c].length;
-          options.onProgress?.(done, matches.length);
+          if (!camera) options.onProgress?.(done, matches.length);
         }
       }),
     );
   } finally {
     workers.forEach((w) => w.terminate());
   }
-  options.onLog?.(`[colmap] geometric verification in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+  options.onLog?.(`[colmap] ${label} in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
   return results;
 }
 
@@ -200,27 +204,42 @@ export async function reconstruct(
   if (features.some((f) => f.width !== width || f.height !== height)) throw new Error("All images must have the same size (one shared camera).");
   const wasmModel = WASM_MODELS.indexOf(options.cameraModel ?? "RADIAL");
   const seed = options.seed ?? 0;
-  const geometries = await verifyParallel(width, height, wasmModel, features, matches, seed, options);
+  const geometries = await pairsParallel("geometric verification", width, height, wasmModel, features, matches, seed, options);
   if (!geometries) options.onProgress?.(matches.length, matches.length);
+  const preview =
+    options.onPreview &&
+    ((m: PreviewMessage) => {
+      const pts = m.points;
+      const points: Reconstruction["points"] = [];
+      for (let j = 0; j < pts.length; j += 6) {
+        points.push({ xyz: [pts[j], pts[j + 1], pts[j + 2]], color: [pts[j + 3], pts[j + 4], pts[j + 5]], error: 0, track: [] });
+      }
+      const camera = { model: "SIMPLE_PINHOLE" as const, width, height, focal: 1.2 * Math.max(width, height), cx: width / 2, cy: height / 2, params: [] };
+      options.onPreview!(m.stage, { camera, images: posesToImages(names, m.poses), points });
+    });
   const w = newWorker();
   let r: MapMessage;
   try {
-    r = await request<MapMessage>(
-      w,
-      { kind: "map", width, height, model: wasmModel, names, keypoints: features.map((f) => f.keypoints), matches, seed, geometries },
-      options.onLog,
-      options.signal,
-      options.onPreview &&
-        ((m) => {
-          const pts = m.points;
-          const points: Reconstruction["points"] = [];
-          for (let j = 0; j < pts.length; j += 6) {
-            points.push({ xyz: [pts[j], pts[j + 1], pts[j + 2]], color: [pts[j + 3], pts[j + 4], pts[j + 5]], error: 0, track: [] });
-          }
-          const camera = { model: "SIMPLE_PINHOLE" as const, width, height, focal: 1.2 * Math.max(width, height), cx: width / 2, cy: height / 2, params: [] };
-          options.onPreview!(m.stage, { camera, images: posesToImages(names, m.poses), points });
-        }),
-    );
+    const req: WorkerRequest = { kind: "map", width, height, model: wasmModel, names, keypoints: features.map((f) => f.keypoints), matches, seed, geometries };
+    if (!geometries) {
+      r = await request<MapMessage>(w, req, options.onLog, options.signal, preview);
+    } else {
+      // Calibration in the mapping worker, its relative-pose re-estimation in
+      // parallel workers, then the global mapper on the same database.
+      const cal = await request<CalibratedMessage>(w, { ...req, calibrateOnly: true }, options.onLog, options.signal);
+      const byPair = new Map(matches.map((pm) => [`${pm.a},${pm.b}`, pm]));
+      const pairs: PairMatches[] = [];
+      for (let i = 0; i < cal.pairs.length; i += 2) {
+        const a = cal.pairs[i], b = cal.pairs[i + 1];
+        const pm = byPair.get(`${a},${b}`);
+        const swapped = pm ? undefined : byPair.get(`${b},${a}`);
+        if (pm) pairs.push(pm);
+        else if (swapped) pairs.push({ a, b, ia: swapped.ib, ib: swapped.ia });
+        else throw new Error(`COLMAP: no matches for calibrated pair ${a}, ${b}`);
+      }
+      const relativePoses = (await pairsParallel("relative pose re-estimation", width, height, wasmModel, features, pairs, seed, options, cal.camera))!;
+      r = await request<MapMessage>(w, { kind: "mapRun", seed, relativePoses }, options.onLog, options.signal, preview);
+    }
   } finally {
     w.terminate();
   }

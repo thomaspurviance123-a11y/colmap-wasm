@@ -177,6 +177,10 @@ void SendPreview(int stage, const Reconstruction& rec, const std::vector<image_t
 std::vector<double> g_ver_d;
 std::vector<uint32_t> g_ver_u;
 bool g_verified = false;  // the mapping database already has its two-view geometries
+// --- parallel relative-pose re-estimation after the view-graph calibration
+bool g_calibrated = false;       // calibration done by cw_map_calibrate
+std::vector<uint32_t> g_cal_pairs;  // input indices a, b of the pairs to re-estimate
+std::vector<double> g_cal_camera;   // the calibrated camera (PutCamera layout)
 
 }  // namespace
 
@@ -222,6 +226,7 @@ EMSCRIPTEN_KEEPALIVE int cw_map_begin(int width, int height, int model) {
     InitLogging();
     g_db = Database::Open(":memory:");
     g_verified = false;
+    g_calibrated = false;
     g_camera = InitialCamera(width, height, model);
     g_camera.camera_id = g_db->WriteCamera(g_camera);
     Rig rig;
@@ -278,13 +283,23 @@ EMSCRIPTEN_KEEPALIVE int cw_map_matches(int a, int b, const uint32_t* matches, i
  */
 EMSCRIPTEN_KEEPALIVE int cw_verify(int width, int height, int model, const float* keypoints, const int32_t* offsets,
                                    int num_images, const uint32_t* pairs, int num_pairs, const uint32_t* matches,
-                                   int seed) {
+                                   int seed, const double* calibrated, int calibrated_size) {
   return Guard([&] {
     InitLogging();
     SetPRNGSeed(seed);
-    const Camera camera = InitialCamera(width, height, model);
+    // With a calibrated camera: the relative-pose re-estimation of the
+    // view-graph calibration (ReestimateRelativePoses), same options.
+    const bool reestimate = calibrated_size > 0;
+    const Camera camera = reestimate ? Reader{calibrated}.camera() : InitialCamera(width, height, model);
     TwoViewGeometryOptions geometry;
     geometry.ransac_options.random_seed = seed;
+    if (reestimate) {
+      const ViewGraphCalibrationOptions calibration;
+      geometry.compute_relative_pose = true;
+      geometry.ransac_options.max_error = calibration.relpose_max_error;
+      geometry.min_num_inliers = calibration.relpose_min_num_inliers;
+      geometry.min_inlier_ratio = calibration.relpose_min_inlier_ratio;
+    }
     std::vector<std::vector<Eigen::Vector2d>> points(num_images);
     for (int i = 0; i < num_images; ++i) {
       for (int k = offsets[i]; k < offsets[i + 1]; ++k) points[i].emplace_back(keypoints[6 * k], keypoints[6 * k + 1]);
@@ -298,6 +313,11 @@ EMSCRIPTEN_KEEPALIVE int cw_verify(int width, int height, int model, const float
       for (uint32_t k = 0; k < pr[4]; ++k, ++at) {
         m[k].point2D_idx1 = matches[2 * at];
         m[k].point2D_idx2 = matches[2 * at + 1];
+      }
+      if (reestimate) {
+        PutGeometry(g_ver_d, g_ver_u, static_cast<int>(pr[2]), static_cast<int>(pr[3]),
+                    EstimateCalibratedTwoViewGeometry(camera, points[pr[0]], camera, points[pr[1]], m, geometry));
+        continue;
       }
       TwoViewGeometry tvg;
       if (m.size() < static_cast<size_t>(geometry.min_num_inliers)) {
@@ -324,7 +344,7 @@ EMSCRIPTEN_KEEPALIVE int cw_ver_u_size() { return static_cast<int>(g_ver_u.size(
 
 /** Writes two-view geometries from cw_verify (tags = input indices) to the
  *  mapping database; cw_map_run then skips its own verification. */
-EMSCRIPTEN_KEEPALIVE int cw_map_geometries(const double* d, int nd, const uint32_t* u) {
+EMSCRIPTEN_KEEPALIVE int cw_map_geometries(const double* d, int nd, const uint32_t* u, int update) {
   return Guard([&] {
     Reader r{d};
     size_t ui = 0;
@@ -351,13 +371,62 @@ EMSCRIPTEN_KEEPALIVE int cw_map_geometries(const double* d, int nd, const uint32
         m.point2D_idx1 = u[ui++];
         m.point2D_idx2 = u[ui++];
       }
-      g_db->WriteTwoViewGeometry(g_image_ids.at(a), g_image_ids.at(b), g);
+      if (update) {
+        g_db->UpdateTwoViewGeometry(g_image_ids.at(a), g_image_ids.at(b), g);
+      } else {
+        g_db->WriteTwoViewGeometry(g_image_ids.at(a), g_image_ids.at(b), g);
+      }
       ++count;
     }
-    g_verified = true;
+    if (!update) g_verified = true;
     return count;
   });
 }
+
+/**
+ * View-graph calibration without its relative-pose re-estimation, which the
+ * page then spreads over workers (cw_verify with the calibrated camera) and
+ * writes back with cw_map_geometries(update = 1). The pairs to re-estimate
+ * (cw_cal_pairs) are those the calibration kept, as COLMAP's
+ * ReestimateRelativePoses would get them. Returns their number.
+ */
+EMSCRIPTEN_KEEPALIVE int cw_map_calibrate(int seed) {
+  return Guard([&] {
+    SetPRNGSeed(seed);
+    Timer timer;
+    timer.Start();
+    std::unordered_map<image_pair_t, bool> candidates;
+    for (const auto& [pair_id, tvg] : g_db->ReadTwoViewGeometries()) {
+      candidates[pair_id] =
+          tvg.config == TwoViewGeometry::CALIBRATED || tvg.config == TwoViewGeometry::UNCALIBRATED;
+    }
+    ViewGraphCalibrationOptions calibration;
+    calibration.random_seed = seed;
+    calibration.reestimate_relative_pose = false;
+    if (!CalibrateViewGraph(calibration, g_db.get())) {
+      std::fprintf(stderr, "[colmap] view graph calibration failed, continuing without it\n");
+    }
+    std::unordered_map<image_t, uint32_t> index;
+    for (size_t i = 0; i < g_image_ids.size(); ++i) index[g_image_ids[i]] = static_cast<uint32_t>(i);
+    g_cal_pairs.clear();
+    for (const auto& [pair_id, tvg] : g_db->ReadTwoViewGeometries()) {
+      const auto it = candidates.find(pair_id);
+      if (it == candidates.end() || !it->second || tvg.config != TwoViewGeometry::CALIBRATED) continue;
+      const auto [id1, id2] = PairIdToImagePair(pair_id);
+      g_cal_pairs.push_back(index.at(id1));
+      g_cal_pairs.push_back(index.at(id2));
+    }
+    g_cal_camera.clear();
+    PutCamera(g_cal_camera, g_db->ReadCamera(g_camera.camera_id));
+    g_calibrated = true;
+    std::fprintf(stderr, "[colmap] focal length calibration in %.1f s\n", timer.ElapsedSeconds());
+    return static_cast<int>(g_cal_pairs.size() / 2);
+  });
+}
+
+EMSCRIPTEN_KEEPALIVE const uint32_t* cw_cal_pairs() { return g_cal_pairs.data(); }
+EMSCRIPTEN_KEEPALIVE const double* cw_cal_camera() { return g_cal_camera.data(); }
+EMSCRIPTEN_KEEPALIVE int cw_cal_camera_size() { return static_cast<int>(g_cal_camera.size()); }
 
 /** Geometric verification, view-graph calibration and the global mapper, all
  *  seeded with `seed`. Returns the number of registered images. */
@@ -398,7 +467,9 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     }
     std::fprintf(stderr, "[colmap] geometric verification in %.1f s\n", timer.ElapsedSeconds());
     }
-    // `colmap view_graph_calibrator`, seeded (natively it is not)
+    // `colmap view_graph_calibrator`, seeded (natively it is not), unless done
+    // by cw_map_calibrate with the re-estimation in parallel workers
+    if (!g_calibrated) {
     timer.Restart();
     ViewGraphCalibrationOptions calibration;
     calibration.random_seed = seed;
@@ -406,6 +477,7 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
       std::fprintf(stderr, "[colmap] view graph calibration failed, continuing without it\n");
     }
     std::fprintf(stderr, "[colmap] view graph calibration in %.1f s\n", timer.ElapsedSeconds());
+    }
     // `colmap global_mapper`
     timer.Restart();
     GlobalPipelineOptions options;

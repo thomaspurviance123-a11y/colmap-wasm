@@ -69,12 +69,16 @@ writeFileSync(
   _cw_map_image(name: number, keypoints: number, n: number): number;
   _cw_map_matches(a: number, b: number, matches: number, n: number): number;
   _cw_map_run(seed: number): number;
-  _cw_verify(width: number, height: number, model: number, keypoints: number, offsets: number, numImages: number, pairs: number, numPairs: number, matches: number, seed: number): number;
+  _cw_verify(width: number, height: number, model: number, keypoints: number, offsets: number, numImages: number, pairs: number, numPairs: number, matches: number, seed: number, calibrated: number, calibratedSize: number): number;
   _cw_ver_d(): number;
   _cw_ver_d_size(): number;
   _cw_ver_u(): number;
   _cw_ver_u_size(): number;
-  _cw_map_geometries(d: number, nd: number, u: number): number;
+  _cw_map_geometries(d: number, nd: number, u: number, update: number): number;
+  _cw_map_calibrate(seed: number): number;
+  _cw_cal_pairs(): number;
+  _cw_cal_camera(): number;
+  _cw_cal_camera_size(): number;
   _cw_res_camera(): number;
   _cw_res_camera_model(): number;
   _cw_res_camera_num_params(): number;
