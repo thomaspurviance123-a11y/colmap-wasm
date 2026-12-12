@@ -73,3 +73,14 @@ export interface Progress {
   done: number;
   total: number;
 }
+
+/** A verified pair: the raw matches and the ones the geometric check kept. */
+export interface VerifiedPair {
+  a: number;
+  b: number;
+  /** Raw matches (keypoint indices in A and B). */
+  raw: PairMatches;
+  /** Kept matches: keypoint indices in A and B. */
+  ia: Uint32Array;
+  ib: Uint32Array;
+}

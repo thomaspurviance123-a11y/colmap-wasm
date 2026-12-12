@@ -70,6 +70,8 @@ export interface SiftMatchOptions {
   /** Pairs per GPU dispatch. */
   batch?: number;
   onProgress?: (done: number, total: number) => void;
+  /** The last pair of each GPU batch as soon as it is matched (for a live view). */
+  onPair?: (pair: PairMatches) => void;
 }
 
 export class SiftMatcher {
@@ -105,7 +107,7 @@ export class SiftMatcher {
 
   /** Matches the requested pairs of images. `descriptors`: 128 bytes per keypoint, per image. */
   async match(descriptors: Uint8Array[], pairs: [number, number][], options: SiftMatchOptions = {}): Promise<PairMatches[]> {
-    const { maxRatio = 0.8, maxDistance = 0.7, crossCheck = true, batch = 48, onProgress } = options;
+    const { maxRatio = 0.8, maxDistance = 0.7, crossCheck = true, batch = 48, onProgress, onPair } = options;
     const f = Math.fround;
     const inv = f(1 / SQ_NORM), ratio = f(maxRatio), maxDist = f(maxDistance);
     const angle = (dot: number) => f(Math.acos(Math.min(f(inv * dot), 1)));
@@ -190,6 +192,7 @@ export class SiftMatcher {
           }
           out.push({ a, b, ia: Uint32Array.from(ia), ib: Uint32Array.from(ib) });
         });
+        onPair?.(out[out.length - 1]);
         onProgress?.(Math.min(s + batch, pairs.length), pairs.length);
       }
     } finally {

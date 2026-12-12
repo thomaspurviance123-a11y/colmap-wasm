@@ -6,7 +6,7 @@ import { exhaustivePairs } from "./pairs.ts";
 import type { CalibratedMessage, FeaturesMessage, MapMessage, PreviewMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 import { SiftMatcher } from "./sift-matcher.ts";
 import { CAMERA_MODEL_IDS } from "./types.ts";
-import type { CameraModel, Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
+import type { CameraModel, Features, ImageInput, PairMatches, Progress, Reconstruction, VerifiedPair } from "./types.ts";
 
 const newWorker = () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
 
@@ -113,6 +113,8 @@ export interface MapOptions {
    * refinement. Points are thinned to ~30k.
    */
   onPreview?: (step: number, preview: Reconstruction) => void;
+  /** The last pair of each verification chunk as soon as it is checked (for a live view). */
+  onVerifiedPair?: (pair: VerifiedPair) => void;
   /** COLMAP's log lines (verification, calibration and mapper stages). */
   onLog?: (line: string) => void;
   signal?: AbortSignal;
@@ -125,6 +127,32 @@ function posesToImages(names: string[], poses: Float64Array): Reconstruction["im
       ? { name, registered: true, R: Float64Array.from(p.subarray(1, 10)), t: [p[10], p[11], p[12]] as [number, number, number] }
       : { name, registered: false, R: null, t: null };
   });
+}
+
+/** The last two-view geometry in a verification result (layout: native/entry/web.cc, PutGeometry). */
+function lastGeometry(v: VerifiedMessage): { a: number; b: number; inliers: Uint32Array } | null {
+  const d = v.d;
+  let i = 0, ui = 0;
+  let last: { a: number; b: number; inliers: Uint32Array } | null = null;
+  while (i < d.length) {
+    const a = d[i++], b = d[i++];
+    i += 2; // config, tri_angle
+    const mask = d[i++];
+    if (mask & 1) i += 9;
+    if (mask & 2) i += 9;
+    if (mask & 4) i += 9;
+    if (mask & 8) i += 7;
+    for (const bit of [16, 32]) {
+      if (mask & bit) {
+        i += 4; // model, width, height, prior focal
+        i += 1 + d[i]; // n, params
+      }
+    }
+    const count = d[i++];
+    last = { a, b, inliers: v.u.subarray(ui, ui + 2 * count) };
+    ui += 2 * count;
+  }
+  return last;
 }
 
 /**
@@ -181,7 +209,19 @@ async function pairsParallel(
             options.signal,
           );
           done += chunks[c].length;
-          if (!camera) options.onProgress?.(done, matches.length);
+          if (!camera) {
+            options.onProgress?.(done, matches.length);
+            const g = options.onVerifiedPair && lastGeometry(results[c]);
+            const raw = g && chunks[c].find((pm) => pm.a === g.a && pm.b === g.b);
+            if (g && raw) {
+              const n = g.inliers.length / 2, ia = new Uint32Array(n), ib = new Uint32Array(n);
+              for (let k = 0; k < n; k++) {
+                ia[k] = g.inliers[2 * k];
+                ib[k] = g.inliers[2 * k + 1];
+              }
+              options.onVerifiedPair!({ a: g.a, b: g.b, raw, ia, ib });
+            }
+          }
         }
       }),
     );
@@ -272,6 +312,10 @@ export interface EstimateOptions {
   onPreview?: MapOptions["onPreview"];
   /** See `ExtractOptions.onFeatures`. */
   onFeatures?: ExtractOptions["onFeatures"];
+  /** The last pair of each matching batch as soon as it is matched (for a live view). */
+  onMatchedPair?: (pair: PairMatches) => void;
+  /** See `MapOptions.onVerifiedPair`. */
+  onVerifiedPair?: MapOptions["onVerifiedPair"];
   /** Image pairs to match (default: all pairs; see `sequentialPairs` for video frames). */
   pairs?: [number, number][];
   masks?: (Blob | null | undefined)[];
@@ -311,7 +355,7 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
     matches = await matcher.match(
       features.map((f) => f.descriptors),
       pairs,
-      { onProgress: (done, total) => onProgress?.({ stage: "matching", done, total }) },
+      { onProgress: (done, total) => onProgress?.({ stage: "matching", done, total }), onPair: options.onMatchedPair },
     );
   } finally {
     matcher.destroy();
@@ -323,6 +367,7 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
     seed: options.seed,
     workers: options.workers,
     onPreview: options.onPreview,
+    onVerifiedPair: options.onVerifiedPair,
     onLog: options.onLog,
     signal,
     onProgress: (done, total) => {
