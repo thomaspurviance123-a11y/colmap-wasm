@@ -145,6 +145,16 @@ runBtn.onclick = async () => {
       cameraModel,
       pairs,
       onProgress: (p) => setStage(p.stage, p.done / p.total),
+      onPreview: (step, rec) => {
+        const placed = rec.images.filter((im) => im.registered).length;
+        const what = step === 1 ? "cameras placed" : step <= 4 ? `refining ${step - 1}/3` : "final refinement";
+        stats.replaceChildren(
+          ...[`${placed}/${n} cameras`, what].map((s) => Object.assign(document.createElement("span"), { textContent: s })),
+        );
+        stats.hidden = false;
+        empty.hidden = true;
+        viewer.show(rec, true);
+      },
       onLog: log,
     });
     setStage("done", 1);

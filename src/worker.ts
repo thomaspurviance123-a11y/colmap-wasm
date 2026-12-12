@@ -31,6 +31,7 @@ const module: Promise<ColmapModule> = createModule({
   printErr: (s) => forwardLogs && post({ kind: "log", text: s.replace(/^[IWEF]\d{8} [\d:.]+\s+\d+ [^\]]+\] /, "") }),
   // COLMAP CHECK failures and wasm traps end here (the call then throws).
   onAbort: (what) => post({ kind: "log", text: `COLMAP aborted: ${what}` }),
+  onPreview: (stage, poses, points) => post({ kind: "preview", stage, poses, points }, [poses.buffer, points.buffer]),
 });
 
 function check(m: ColmapModule, r: number) {

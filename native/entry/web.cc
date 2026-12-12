@@ -127,6 +127,51 @@ struct Reader {
   }
 };
 
+// --- live preview while the global mapper runs
+// Calls Module.onPreview(stage, poses, points) from inside cw_map_run; the
+// worker posts it to the page right away (the page runs on another thread).
+EM_JS(void, cw_js_preview, (int stage, const double* poses, int num_poses, const float* points, int num_points), {
+  if (Module.onPreview) {
+    Module.onPreview(stage, HEAPF64.slice(poses / 8, poses / 8 + 13 * num_poses),
+                     HEAPF32.slice(points / 4, points / 4 + 6 * num_points));
+  }
+});
+
+/** Per input image: registered (0/1), R (row-major, world → camera), t. */
+std::vector<double> PosesOf(const Reconstruction& rec, const std::vector<image_t>& image_ids) {
+  std::vector<double> poses(image_ids.size() * 13, 0);
+  for (size_t i = 0; i < image_ids.size(); ++i) {
+    if (!rec.ExistsImage(image_ids[i])) continue;
+    const Image& image = rec.Image(image_ids[i]);
+    if (!image.HasPose()) continue;
+    const Rigid3d pose = image.CamFromWorld();
+    const Eigen::Matrix3d R = pose.rotation().toRotationMatrix();
+    double* out = &poses[13 * i];
+    out[0] = 1;
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) out[1 + 3 * r + c] = R(r, c);
+    for (int k = 0; k < 3; ++k) out[10 + k] = pose.translation()(k);
+  }
+  return poses;
+}
+
+/** Sends the in-progress reconstruction (at most ~30k points) to the page. */
+void SendPreview(int stage, const Reconstruction& rec, const std::vector<image_t>& image_ids) {
+  const std::vector<double> poses = PosesOf(rec, image_ids);
+  const size_t n = rec.NumPoints3D(), stride = std::max<size_t>(1, n / 30000);
+  std::vector<float> points;
+  points.reserve(6 * (n / stride + 1));
+  size_t k = 0;
+  for (const auto& [id, point] : rec.Points3D()) {
+    if (k++ % stride) continue;
+    points.insert(points.end(), {static_cast<float>(point.xyz(0)), static_cast<float>(point.xyz(1)),
+                                 static_cast<float>(point.xyz(2)), static_cast<float>(point.color(0)),
+                                 static_cast<float>(point.color(1)), static_cast<float>(point.color(2))});
+  }
+  cw_js_preview(stage, poses.data(), static_cast<int>(image_ids.size()), points.data(),
+                static_cast<int>(points.size() / 6));
+}
+
 // --- parallel verification (a worker without a database)
 std::vector<double> g_ver_d;
 std::vector<uint32_t> g_ver_u;
@@ -366,7 +411,18 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     options.num_threads = 1;
     options.random_seed = seed;
     auto manager = std::make_shared<ReconstructionManager>();
-    GlobalPipeline(options, g_db, manager).Run();
+    GlobalPipeline pipeline(options, g_db, manager);
+    // After global positioning, each refinement iteration and retriangulation.
+    int preview_stage = 0;
+    pipeline.AddCallback(GlobalPipeline::MODEL_UPDATE_CALLBACK, [&] {
+      if (manager->Size() == 0) return;
+      try {
+        SendPreview(++preview_stage, *manager->Get(manager->Size() - 1), g_image_ids);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "[colmap] preview failed: %s\n", e.what());
+      }
+    });
+    pipeline.Run();
     std::fprintf(stderr, "[colmap] global mapper in %.1f s\n", timer.ElapsedSeconds());
 
     g_poses.assign(g_image_ids.size() * 13, 0);

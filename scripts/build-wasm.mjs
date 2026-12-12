@@ -91,6 +91,8 @@ export default function createModule(options?: {
   print?: (s: string) => void;
   printErr?: (s: string) => void;
   onAbort?: (what: unknown) => void;
+  /** In-progress reconstruction from the global mapper (see cw_js_preview). */
+  onPreview?: (stage: number, poses: Float64Array, points: Float32Array) => void;
   locateFile?: (path: string, prefix: string) => string;
 }): Promise<ColmapModule>;
 `,

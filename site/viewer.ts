@@ -42,7 +42,8 @@ export class Viewer {
     this.camera.updateProjectionMatrix();
   }
 
-  show(rec: Reconstruction) {
+  /** `preview`: an in-progress step; keeps the user's view and rotation state. */
+  show(rec: Reconstruction, preview = false) {
     for (const c of [...this.content.children]) {
       this.content.remove(c);
       (c as THREE.Mesh).geometry?.dispose();
@@ -116,6 +117,6 @@ export class Viewer {
     lg.setAttribute("position", new THREE.Float32BufferAttribute(lines, 3));
     lg.setAttribute("color", new THREE.Float32BufferAttribute(lineCol, 3));
     this.content.add(new THREE.LineSegments(lg, new THREE.LineBasicMaterial({ vertexColors: true })));
-    this.controls.autoRotate = true;
+    if (!preview) this.controls.autoRotate = true;
   }
 }

@@ -56,4 +56,15 @@ export interface MapMessage {
   tracks: Int32Array;
 }
 
-export type WorkerMessage = FeaturesMessage | MapMessage | VerifiedMessage | { kind: "log"; text: string } | { kind: "error"; text: string };
+/** In-progress reconstruction during the global mapper. */
+export interface PreviewMessage {
+  kind: "preview";
+  /** 1 after global positioning, then once per refinement step. */
+  stage: number;
+  /** Per input image: registered (0/1), R (row-major), t. */
+  poses: Float64Array;
+  /** Per point: x, y, z, r, g, b (0–255). */
+  points: Float32Array;
+}
+
+export type WorkerMessage = FeaturesMessage | MapMessage | VerifiedMessage | PreviewMessage | { kind: "log"; text: string } | { kind: "error"; text: string };

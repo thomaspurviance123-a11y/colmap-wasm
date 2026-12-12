@@ -3,7 +3,7 @@
 // global mapper in a worker.
 
 import { exhaustivePairs } from "./pairs.ts";
-import type { FeaturesMessage, MapMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
+import type { FeaturesMessage, MapMessage, PreviewMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 import { SiftMatcher } from "./sift-matcher.ts";
 import { CAMERA_MODEL_IDS } from "./types.ts";
 import type { CameraModel, Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
@@ -13,7 +13,13 @@ const newWorker = () => new Worker(new URL("./worker.js", import.meta.url), { ty
 const aborted = () => new DOMException("cancelled", "AbortError");
 
 /** One request on a worker; rejects on its errors and on `signal`. */
-function request<T extends WorkerMessage>(w: Worker, req: WorkerRequest, log?: (s: string) => void, signal?: AbortSignal): Promise<T> {
+function request<T extends WorkerMessage>(
+  w: Worker,
+  req: WorkerRequest,
+  log?: (s: string) => void,
+  signal?: AbortSignal,
+  preview?: (m: PreviewMessage) => void,
+): Promise<T> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(aborted());
     const abort = () => reject(aborted());
@@ -21,6 +27,7 @@ function request<T extends WorkerMessage>(w: Worker, req: WorkerRequest, log?: (
     w.onmessage = (ev: MessageEvent<WorkerMessage>) => {
       const m = ev.data;
       if (m.kind === "log") return log?.(m.text);
+      if (m.kind === "preview") return preview?.(m);
       signal?.removeEventListener("abort", abort);
       if (m.kind === "error") reject(new Error(`COLMAP: ${m.text}`));
       else resolve(m as T);
@@ -97,9 +104,23 @@ export interface MapOptions {
   workers?: number;
   /** Progress of the parallel geometric verification (pairs). */
   onProgress?: (done: number, total: number) => void;
+  /**
+   * The global mapper's in-progress result: after global positioning (step 1),
+   * then after each refinement step. Points are thinned to ~30k.
+   */
+  onPreview?: (step: number, preview: Reconstruction) => void;
   /** COLMAP's log lines (verification, calibration and mapper stages). */
   onLog?: (line: string) => void;
   signal?: AbortSignal;
+}
+
+function posesToImages(names: string[], poses: Float64Array): Reconstruction["images"] {
+  return names.map((name, i) => {
+    const p = poses.subarray(13 * i, 13 * i + 13);
+    return p[0]
+      ? { name, registered: true, R: Float64Array.from(p.subarray(1, 10)), t: [p[10], p[11], p[12]] as [number, number, number] }
+      : { name, registered: false, R: null, t: null };
+  });
 }
 
 /**
@@ -188,16 +209,21 @@ export async function reconstruct(
       { kind: "map", width, height, model: wasmModel, names, keypoints: features.map((f) => f.keypoints), matches, seed, geometries },
       options.onLog,
       options.signal,
+      options.onPreview &&
+        ((m) => {
+          const pts = m.points;
+          const points: Reconstruction["points"] = [];
+          for (let j = 0; j < pts.length; j += 6) {
+            points.push({ xyz: [pts[j], pts[j + 1], pts[j + 2]], color: [pts[j + 3], pts[j + 4], pts[j + 5]], error: 0, track: [] });
+          }
+          const camera = { model: "SIMPLE_PINHOLE" as const, width, height, focal: 1.2 * Math.max(width, height), cx: width / 2, cy: height / 2, params: [] };
+          options.onPreview!(m.stage, { camera, images: posesToImages(names, m.poses), points });
+        }),
     );
   } finally {
     w.terminate();
   }
-  const images = names.map((name, i) => {
-    const p = r.poses.subarray(13 * i, 13 * i + 13);
-    return p[0]
-      ? { name, registered: true, R: Float64Array.from(p.subarray(1, 10)), t: [p[10], p[11], p[12]] as [number, number, number] }
-      : { name, registered: false, R: null, t: null };
-  });
+  const images = posesToImages(names, r.poses);
   const points: Reconstruction["points"] = [];
   for (let j = 0, at = 0; j < r.points.length / 4; j++) {
     const len = r.tracks[at++];
@@ -219,6 +245,8 @@ export async function reconstruct(
 export interface EstimateOptions {
   /** Shared camera model (default "RADIAL"), see `MapOptions.cameraModel`. */
   cameraModel?: CameraModel;
+  /** See `MapOptions.onPreview`. */
+  onPreview?: MapOptions["onPreview"];
   /** Image pairs to match (default: all pairs; see `sequentialPairs` for video frames). */
   pairs?: [number, number][];
   masks?: (Blob | null | undefined)[];
@@ -268,6 +296,7 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
     cameraModel: options.cameraModel,
     seed: options.seed,
     workers: options.workers,
+    onPreview: options.onPreview,
     onLog: options.onLog,
     signal,
     onProgress: (done, total) => {
