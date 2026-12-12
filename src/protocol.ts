@@ -59,7 +59,7 @@ export interface MapMessage {
 /** In-progress reconstruction during the global mapper. */
 export interface PreviewMessage {
   kind: "preview";
-  /** 1 after global positioning, then once per refinement step. */
+  /** 1 placing cameras, 2–4 refinement iterations, 5 final refinement. */
   stage: number;
   /** Per input image: registered (0/1), R (row-major), t. */
   poses: Float64Array;

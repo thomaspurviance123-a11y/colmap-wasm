@@ -105,8 +105,9 @@ export interface MapOptions {
   /** Progress of the parallel geometric verification (pairs). */
   onProgress?: (done: number, total: number) => void;
   /**
-   * The global mapper's in-progress result: after global positioning (step 1),
-   * then after each refinement step. Points are thinned to ~30k.
+   * The global mapper's in-progress result, about once per second: step 1
+   * while the cameras are placed, 2–4 refinement iterations, 5 final
+   * refinement. Points are thinned to ~30k.
    */
   onPreview?: (step: number, preview: Reconstruction) => void;
   /** COLMAP's log lines (verification, calibration and mapper stages). */

@@ -139,15 +139,27 @@ runBtn.onclick = async () => {
     const n = frames.length;
     const pairs = checked("ordered") ? sequentialPairs(n, { window: num("window"), loop: checked("loop") }) : exhaustivePairs(n);
     log(`${n} frames, ${pairs.length} pairs`);
+    let previewing = false;
     const cameraModel = $<HTMLSelectElement>("model").value as CameraModel;
     log(`camera model ${cameraModel}, max frame side ${num("maxside")} px`);
     result = await estimatePoses(frames, {
       cameraModel,
       pairs,
-      onProgress: (p) => setStage(p.stage, p.done / p.total),
+      onProgress: (p) => {
+        setStage(p.stage, p.done / p.total);
+        if (previewing) return;
+        const label =
+          p.stage === "features" ? `Finding features ${p.done}/${p.total}` :
+          p.stage === "matching" ? `Matching photo pairs ${p.done}/${p.total}` :
+          p.stage === "verification" ? `Checking matches ${p.done.toLocaleString("en-US")}/${p.total.toLocaleString("en-US")}` :
+          "Calibrating and orienting cameras…";
+        stats.replaceChildren(Object.assign(document.createElement("span"), { textContent: label }));
+        stats.hidden = false;
+      },
       onPreview: (step, rec) => {
+        previewing = true;
         const placed = rec.images.filter((im) => im.registered).length;
-        const what = step === 1 ? "cameras placed" : step <= 4 ? `refining ${step - 1}/3` : "final refinement";
+        const what = step === 1 ? "placing cameras" : step <= 4 ? `refining ${step - 1}/3` : "final refinement";
         stats.replaceChildren(
           ...[`${placed}/${n} cameras`, what].map((s) => Object.assign(document.createElement("span"), { textContent: s })),
         );

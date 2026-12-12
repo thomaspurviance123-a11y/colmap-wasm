@@ -4,6 +4,7 @@
 // src/sift-matcher.ts). Single-threaded; results stay valid until the next
 // call of the same group.
 #include "colmap/controllers/global_pipeline.h"
+#include "colmap/estimators/global_positioning.h"
 #include "colmap/estimators/two_view_geometry.h"
 #include "colmap/estimators/view_graph_calibration.h"
 #include "colmap/feature/extractor.h"
@@ -411,18 +412,45 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     options.num_threads = 1;
     options.random_seed = seed;
     auto manager = std::make_shared<ReconstructionManager>();
-    GlobalPipeline pipeline(options, g_db, manager);
-    // After global positioning, each refinement iteration and retriangulation.
-    int preview_stage = 0;
-    pipeline.AddCallback(GlobalPipeline::MODEL_UPDATE_CALLBACK, [&] {
-      if (manager->Size() == 0) return;
+    // Live preview. Stage: 1 global positioning, 2–4 refinement iterations,
+    // 5 retriangulation and final refinement. Solver iterations update the
+    // reconstruction in place and send at most one preview per second; the
+    // mapper's model updates (end of each stage) always send one.
+    int model_updates = 0;
+    double last_preview = -1e9;
+    auto preview = [&](const Reconstruction& rec, bool force) {
+      const double now = emscripten_get_now();
+      if (!force && now - last_preview < 1000) return;
+      last_preview = now;
       try {
-        SendPreview(++preview_stage, *manager->Get(manager->Size() - 1), g_image_ids);
+        SendPreview(std::min(model_updates + 1, 5), rec, g_image_ids);
       } catch (const std::exception& e) {
         std::fprintf(stderr, "[colmap] preview failed: %s\n", e.what());
       }
+    };
+    GlobalPositioningProgressHook = [&](const Reconstruction& rec) { preview(rec, false); };
+    auto manager_rec = [&]() -> Reconstruction* {
+      return manager->Size() ? manager->Get(manager->Size() - 1).get() : nullptr;
+    };
+    options.mapper.bundle_adjustment.check_if_stopped = [&] {
+      if (Reconstruction* rec = manager_rec()) preview(*rec, false);
+      return false;
+    };
+    if (options.mapper.bundle_adjustment.ceres) {
+      options.mapper.bundle_adjustment.ceres->solver_options.update_state_every_iteration = true;
+    }
+    GlobalPipeline pipeline(options, g_db, manager);
+    pipeline.AddCallback(GlobalPipeline::MODEL_UPDATE_CALLBACK, [&] {
+      ++model_updates;
+      if (Reconstruction* rec = manager_rec()) preview(*rec, true);
     });
-    pipeline.Run();
+    try {
+      pipeline.Run();
+    } catch (...) {
+      GlobalPositioningProgressHook = nullptr;
+      throw;
+    }
+    GlobalPositioningProgressHook = nullptr;
     std::fprintf(stderr, "[colmap] global mapper in %.1f s\n", timer.ElapsedSeconds());
 
     g_poses.assign(g_image_ids.size() * 13, 0);

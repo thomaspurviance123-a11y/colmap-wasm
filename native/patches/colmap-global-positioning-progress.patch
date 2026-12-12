@@ -1,0 +1,61 @@
+diff --git a/src/colmap/estimators/global_positioning.cc b/src/colmap/estimators/global_positioning.cc
+index dac8674..0b52856 100644
+--- a/src/colmap/estimators/global_positioning.cc
++++ b/src/colmap/estimators/global_positioning.cc
+@@ -8,6 +8,8 @@
+ #include "colmap/util/threading.h"
+ 
+ namespace colmap {
++
++std::function<void(const Reconstruction&)> GlobalPositioningProgressHook;
+ namespace {
+ 
+ Eigen::Vector3d RandVector3d(double low, double high) {
+@@ -62,7 +64,24 @@ bool GlobalPositioner::Solve(const PoseGraph& pose_graph,
+   options_.solver_options.num_threads =
+       GetEffectiveNumThreads(options_.solver_options.num_threads);
+   options_.solver_options.minimizer_progress_to_stdout = VLOG_IS_ON(2);
++  // colmap-wasm: live preview of the positions while solving.
++  struct ProgressCallback : ceres::IterationCallback {
++    GlobalPositioner* self;
++    Reconstruction* reconstruction;
++    ceres::CallbackReturnType operator()(const ceres::IterationSummary&) override {
++      self->ConvertBackResults(*reconstruction);
++      GlobalPositioningProgressHook(*reconstruction);
++      return ceres::SOLVER_CONTINUE;
++    }
++  } progress_callback;
++  progress_callback.self = this;
++  progress_callback.reconstruction = &reconstruction;
++  if (GlobalPositioningProgressHook) {
++    options_.solver_options.update_state_every_iteration = true;
++    options_.solver_options.callbacks.push_back(&progress_callback);
++  }
+   ceres::Solve(options_.solver_options, problem_.get(), &summary);
++  if (GlobalPositioningProgressHook) options_.solver_options.callbacks.pop_back();
+ 
+   if (VLOG_IS_ON(2)) {
+     LOG(INFO) << summary.FullReport();
+diff --git a/src/colmap/estimators/global_positioning.h b/src/colmap/estimators/global_positioning.h
+index 29deba6..861d5fe 100644
+--- a/src/colmap/estimators/global_positioning.h
++++ b/src/colmap/estimators/global_positioning.h
+@@ -4,12 +4,18 @@
+ #include "colmap/scene/reconstruction.h"
+ #include "colmap/util/hash_containers.h"
+ 
++#include <functional>
+ #include <string>
+ 
+ #include <ceres/ceres.h>
+ 
+ namespace colmap {
+ 
++// colmap-wasm: if set, called after each solver iteration of the global
++// positioning with the in-progress positions written to the reconstruction
++// (used for a live preview).
++extern std::function<void(const Reconstruction&)> GlobalPositioningProgressHook;
++
+ struct GlobalPositionerOptions {
+   // Whether to initialize the camera and track positions randomly.
+   bool generate_random_positions = true;
