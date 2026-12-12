@@ -4,7 +4,7 @@
 
 import createModule from "../wasm/colmap.mjs";
 import type { ColmapModule } from "../wasm/colmap.mjs";
-import type { FeaturesMessage, MapMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
+import type { FeaturesMessage, MapMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 
 /** COLMAP's default SIFT max image size (`FeatureExtractionOptions::EffMaxImageSize`). */
 const MAX_IMAGE_SIZE = 3200;
@@ -101,6 +101,45 @@ async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, 
   return { kind: "features", id, width: W, height: H, count: keep.length, ...out };
 }
 
+/** Copies `data` into the wasm heap; free with m._free. */
+function heap(m: ColmapModule, data: Float32Array | Float64Array | Int32Array | Uint32Array): number {
+  const ptr = m._malloc(Math.max(8, data.byteLength));
+  new (data.constructor as Float64ArrayConstructor)(m.HEAPU8.buffer, ptr, data.length).set(data as Float64Array);
+  return ptr;
+}
+
+function verify(m: ColmapModule, req: Extract<WorkerRequest, { kind: "verify" }>): VerifiedMessage {
+  const offsets = new Int32Array(req.keypoints.length + 1);
+  req.keypoints.forEach((k, i) => (offsets[i + 1] = offsets[i] + k.length / 6));
+  const kp = new Float32Array(6 * offsets[req.keypoints.length]);
+  req.keypoints.forEach((k, i) => kp.set(k, 6 * offsets[i]));
+  const pairs = new Uint32Array(5 * req.matches.length);
+  let total = 0;
+  req.matches.forEach((pm, p) => {
+    pairs.set([pm.a, pm.b, req.index[pm.a], req.index[pm.b], pm.ia.length], 5 * p);
+    total += pm.ia.length;
+  });
+  const flat = new Uint32Array(2 * total);
+  let at = 0;
+  for (const pm of req.matches) {
+    for (let k = 0; k < pm.ia.length; k++, at += 2) {
+      flat[at] = pm.ia[k];
+      flat[at + 1] = pm.ib[k];
+    }
+  }
+  const ptrs = [heap(m, kp), heap(m, offsets), heap(m, pairs), heap(m, flat)];
+  try {
+    check(m, m._cw_verify(req.width, req.height, req.model, ptrs[0], ptrs[1], req.keypoints.length, ptrs[2], req.matches.length, ptrs[3], req.seed));
+    return {
+      kind: "verified",
+      d: m.HEAPF64.slice(m._cw_ver_d() / 8, m._cw_ver_d() / 8 + m._cw_ver_d_size()),
+      u: m.HEAPU32.slice(m._cw_ver_u() / 4, m._cw_ver_u() / 4 + m._cw_ver_u_size()),
+    };
+  } finally {
+    ptrs.forEach((p) => m._free(p));
+  }
+}
+
 function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): MapMessage {
   forwardLogs = true;
   check(m, m._cw_map_begin(req.width, req.height, req.model));
@@ -132,6 +171,15 @@ function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): Map
         m._free(ptr);
       }
     }
+    for (const g of req.geometries ?? []) {
+      const d = heap(m, g.d), u = heap(m, g.u);
+      try {
+        check(m, m._cw_map_geometries(d, g.d.length, u));
+      } finally {
+        m._free(d);
+        m._free(u);
+      }
+    }
     const registered = check(m, m._cw_map_run(req.seed));
     post({ kind: "log", text: `wasm memory: ${(m.HEAPU8.length / 2 ** 20).toFixed(0)} MB` });
     const nPts = m._cw_res_num_points();
@@ -157,6 +205,9 @@ self.onmessage = async (ev: MessageEvent<WorkerRequest>) => {
     if (req.kind === "extract") {
       const r = await extract(m, req.data, req.mask, req.id);
       post(r, [r.keypoints.buffer, r.descriptors.buffer, r.colors.buffer]);
+    } else if (req.kind === "verify") {
+      const r = verify(m, req);
+      post(r, [r.d.buffer, r.u.buffer]);
     } else {
       const r = map(m, req);
       post(r, [r.camera.buffer, r.poses.buffer, r.points.buffer, r.tracks.buffer]);

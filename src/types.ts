@@ -66,7 +66,7 @@ export interface Reconstruction {
   points: Point3D[];
 }
 
-export type Stage = "features" | "matching" | "mapping";
+export type Stage = "features" | "matching" | "verification" | "mapping";
 
 export interface Progress {
   stage: Stage;

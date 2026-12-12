@@ -4,7 +4,37 @@ import type { Features, PairMatches } from "./types.ts";
 
 export type WorkerRequest =
   | { kind: "extract"; id: number; data: Blob; mask?: Blob }
-  | { kind: "map"; width: number; height: number; model: number; names: string[]; keypoints: Float32Array[]; matches: PairMatches[]; seed: number };
+  | {
+      kind: "map";
+      width: number;
+      height: number;
+      model: number;
+      names: string[];
+      keypoints: Float32Array[];
+      matches: PairMatches[];
+      seed: number;
+      /** Two-view geometries verified in parallel (`verify`); then the mapper skips its own verification. */
+      geometries?: VerifiedMessage[];
+    }
+  | {
+      kind: "verify";
+      width: number;
+      height: number;
+      model: number;
+      /** Keypoints of the images these pairs use; `index` maps them to input indices. */
+      keypoints: Float32Array[];
+      index: number[];
+      /** Pairs with `a`/`b` as positions in `keypoints`. */
+      matches: PairMatches[];
+      seed: number;
+    };
+
+/** Two-view geometries of some pairs (see native/entry/web.cc for the layout). */
+export interface VerifiedMessage {
+  kind: "verified";
+  d: Float64Array;
+  u: Uint32Array;
+}
 
 export interface FeaturesMessage extends Features {
   kind: "features";
@@ -26,4 +56,4 @@ export interface MapMessage {
   tracks: Int32Array;
 }
 
-export type WorkerMessage = FeaturesMessage | MapMessage | { kind: "log"; text: string } | { kind: "error"; text: string };
+export type WorkerMessage = FeaturesMessage | MapMessage | VerifiedMessage | { kind: "log"; text: string } | { kind: "error"; text: string };

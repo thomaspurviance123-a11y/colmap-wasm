@@ -3,7 +3,7 @@
 // global mapper in a worker.
 
 import { exhaustivePairs } from "./pairs.ts";
-import type { FeaturesMessage, MapMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
+import type { FeaturesMessage, MapMessage, VerifiedMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 import { SiftMatcher } from "./sift-matcher.ts";
 import { CAMERA_MODEL_IDS } from "./types.ts";
 import type { CameraModel, Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
@@ -93,9 +93,74 @@ export interface MapOptions {
   cameraModel?: CameraModel;
   /** Seed for every RANSAC and the mapper (default 0): the same input gives the same cameras. */
   seed?: number;
+  /** Parallel workers for the geometric verification (default: `defaultWorkers()`; 1 = in the mapping worker). */
+  workers?: number;
+  /** Progress of the parallel geometric verification (pairs). */
+  onProgress?: (done: number, total: number) => void;
   /** COLMAP's log lines (verification, calibration and mapper stages). */
   onLog?: (line: string) => void;
   signal?: AbortSignal;
+}
+
+/**
+ * COLMAP's geometric verification of every pair, spread over workers (each
+ * gets a share of the pairs and only the keypoints those pairs use). Same
+ * camera and seed as the mapper's own verification, so the result is the
+ * same, only faster. Returns undefined with one worker (the mapper verifies).
+ */
+async function verifyParallel(
+  width: number,
+  height: number,
+  model: number,
+  features: Features[],
+  matches: PairMatches[],
+  seed: number,
+  options: MapOptions,
+): Promise<VerifiedMessage[] | undefined> {
+  const n = Math.max(1, Math.min(options.workers ?? defaultWorkers(), Math.ceil(matches.length / 50)));
+  if (n < 2) return undefined;
+  // Small chunks keep the workers evenly busy; neighbouring pairs share images.
+  const size = Math.max(20, Math.ceil(matches.length / (n * 8)));
+  const chunks: PairMatches[][] = [];
+  for (let i = 0; i < matches.length; i += size) chunks.push(matches.slice(i, i + size));
+  const workers = Array.from({ length: n }, newWorker);
+  const results: VerifiedMessage[] = new Array(chunks.length);
+  let next = 0, done = 0;
+  options.onLog?.(`[colmap] geometric verification on ${n} workers`);
+  const t0 = performance.now();
+  try {
+    await Promise.all(
+      workers.map(async (w) => {
+        while (next < chunks.length) {
+          const c = next++;
+          const index: number[] = [];
+          const local = new Map<number, number>();
+          const at = (i: number) => {
+            let k = local.get(i);
+            if (k === undefined) {
+              k = index.length;
+              local.set(i, k);
+              index.push(i);
+            }
+            return k;
+          };
+          const pairs = chunks[c].map((pm) => ({ ...pm, a: at(pm.a), b: at(pm.b) }));
+          results[c] = await request<VerifiedMessage>(
+            w,
+            { kind: "verify", width, height, model, keypoints: index.map((i) => features[i].keypoints), index, matches: pairs, seed },
+            undefined,
+            options.signal,
+          );
+          done += chunks[c].length;
+          options.onProgress?.(done, matches.length);
+        }
+      }),
+    );
+  } finally {
+    workers.forEach((w) => w.terminate());
+  }
+  options.onLog?.(`[colmap] geometric verification in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+  return results;
 }
 
 /**
@@ -111,12 +176,16 @@ export async function reconstruct(
 ): Promise<Reconstruction> {
   const { width, height } = features[0];
   if (features.some((f) => f.width !== width || f.height !== height)) throw new Error("All images must have the same size (one shared camera).");
+  const wasmModel = WASM_MODELS.indexOf(options.cameraModel ?? "RADIAL");
+  const seed = options.seed ?? 0;
+  const geometries = await verifyParallel(width, height, wasmModel, features, matches, seed, options);
+  if (!geometries) options.onProgress?.(matches.length, matches.length);
   const w = newWorker();
   let r: MapMessage;
   try {
     r = await request<MapMessage>(
       w,
-      { kind: "map", width, height, model: WASM_MODELS.indexOf(options.cameraModel ?? "RADIAL"), names, keypoints: features.map((f) => f.keypoints), matches, seed: options.seed ?? 0 },
+      { kind: "map", width, height, model: wasmModel, names, keypoints: features.map((f) => f.keypoints), matches, seed, geometries },
       options.onLog,
       options.signal,
     );
@@ -195,8 +264,17 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   }
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
-  onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const reconstruction = await reconstruct(names, features, matches, { cameraModel: options.cameraModel, seed: options.seed, onLog: options.onLog, signal });
+  const reconstruction = await reconstruct(names, features, matches, {
+    cameraModel: options.cameraModel,
+    seed: options.seed,
+    workers: options.workers,
+    onLog: options.onLog,
+    signal,
+    onProgress: (done, total) => {
+      onProgress?.({ stage: "verification", done, total });
+      if (done === total) onProgress?.({ stage: "mapping", done: 0, total: 1 });
+    },
+  });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });
   return { reconstruction, features, matches, timings: { features: t1 - t0, matching: t2 - t1, mapping: performance.now() - t2 } };
 }

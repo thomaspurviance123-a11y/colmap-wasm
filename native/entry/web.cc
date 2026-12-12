@@ -61,6 +61,77 @@ std::vector<int32_t> g_tracks;     // per point: length, then (input index, keyp
 int g_camera_model_id = 0;
 std::vector<double> g_camera_params;  // the camera model's params, COLMAP order
 
+
+Camera InitialCamera(int width, int height, int model) {
+  static const char* kModels[] = {"SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV"};
+  THROW_CHECK(model >= 0 && model < 4) << "unknown camera model " << model;
+  return Camera::CreateFromModelName(kInvalidCameraId, kModels[model], 1.2 * std::max(width, height), width, height);
+}
+
+// Two-view geometries travel between workers as a flat list of doubles plus
+// the inlier matches (uint32 pairs). Per pair: a, b, config, tri_angle, mask
+// (1 E, 2 F, 4 H, 8 pose, 16 camera1, 32 camera2), the present parts in that
+// order (3x3 matrices row-major, pose as qw qx qy qz tx ty tz, cameras as
+// model id, width, height, prior focal, n, params), then the inlier count.
+void PutMatrix(std::vector<double>& d, const Eigen::Matrix3d& m) {
+  for (int r = 0; r < 3; ++r)
+    for (int c = 0; c < 3; ++c) d.push_back(m(r, c));
+}
+void PutCamera(std::vector<double>& d, const Camera& cam) {
+  d.insert(d.end(), {static_cast<double>(static_cast<int>(cam.model_id)), static_cast<double>(cam.width),
+                     static_cast<double>(cam.height), cam.has_prior_focal_length ? 1.0 : 0.0,
+                     static_cast<double>(cam.params.size())});
+  d.insert(d.end(), cam.params.begin(), cam.params.end());
+}
+void PutGeometry(std::vector<double>& d, std::vector<uint32_t>& u, int a, int b, const TwoViewGeometry& g) {
+  const int mask = (g.E ? 1 : 0) | (g.F ? 2 : 0) | (g.H ? 4 : 0) | (g.cam2_from_cam1 ? 8 : 0) |
+                   (g.camera1 ? 16 : 0) | (g.camera2 ? 32 : 0);
+  d.insert(d.end(), {static_cast<double>(a), static_cast<double>(b), static_cast<double>(g.config), g.tri_angle,
+                     static_cast<double>(mask)});
+  if (g.E) PutMatrix(d, *g.E);
+  if (g.F) PutMatrix(d, *g.F);
+  if (g.H) PutMatrix(d, *g.H);
+  if (g.cam2_from_cam1) {
+    const Eigen::Quaterniond q(g.cam2_from_cam1->rotation());
+    const Eigen::Vector3d t(g.cam2_from_cam1->translation());
+    d.insert(d.end(), {q.w(), q.x(), q.y(), q.z(), t(0), t(1), t(2)});
+  }
+  if (g.camera1) PutCamera(d, *g.camera1);
+  if (g.camera2) PutCamera(d, *g.camera2);
+  d.push_back(static_cast<double>(g.inlier_matches.size()));
+  for (const FeatureMatch& m : g.inlier_matches) {
+    u.push_back(m.point2D_idx1);
+    u.push_back(m.point2D_idx2);
+  }
+}
+
+struct Reader {
+  const double* d;
+  size_t i = 0;
+  double next() { return d[i++]; }
+  Eigen::Matrix3d matrix() {
+    Eigen::Matrix3d m;
+    for (int r = 0; r < 3; ++r)
+      for (int c = 0; c < 3; ++c) m(r, c) = next();
+    return m;
+  }
+  Camera camera() {
+    Camera cam;
+    cam.model_id = static_cast<CameraModelId>(static_cast<int>(next()));
+    cam.width = static_cast<size_t>(next());
+    cam.height = static_cast<size_t>(next());
+    cam.has_prior_focal_length = next() != 0;
+    cam.params.resize(static_cast<size_t>(next()));
+    for (double& p : cam.params) p = next();
+    return cam;
+  }
+};
+
+// --- parallel verification (a worker without a database)
+std::vector<double> g_ver_d;
+std::vector<uint32_t> g_ver_u;
+bool g_verified = false;  // the mapping database already has its two-view geometries
+
 }  // namespace
 
 extern "C" {
@@ -103,11 +174,9 @@ EMSCRIPTEN_KEEPALIVE const uint8_t* cw_descriptors() { return g_descriptors.data
 EMSCRIPTEN_KEEPALIVE int cw_map_begin(int width, int height, int model) {
   return Guard([&] {
     InitLogging();
-    static const char* kModels[] = {"SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV"};
-    THROW_CHECK(model >= 0 && model < 4) << "unknown camera model " << model;
     g_db = Database::Open(":memory:");
-    g_camera = Camera::CreateFromModelName(kInvalidCameraId, kModels[model],
-                                           1.2 * std::max(width, height), width, height);
+    g_verified = false;
+    g_camera = InitialCamera(width, height, model);
     g_camera.camera_id = g_db->WriteCamera(g_camera);
     Rig rig;
     rig.AddRefSensor(g_camera.SensorId());
@@ -152,6 +221,98 @@ EMSCRIPTEN_KEEPALIVE int cw_map_matches(int a, int b, const uint32_t* matches, i
   });
 }
 
+/**
+ * Geometric verification of some pairs, without a database (one of several
+ * parallel workers). `keypoints`: the images' keypoints (n × 6) back to back,
+ * `offsets`: start of each image in keypoints (in keypoints, num_images + 1
+ * entries). `pairs`: per pair local a, local b, tag a, tag b, match count;
+ * `matches`: the pairs' raw matches back to back. Results (cw_ver_*) carry the
+ * tags. Same camera and seed as the mapping worker, so the result equals the
+ * sequential verification. Returns the number of pairs.
+ */
+EMSCRIPTEN_KEEPALIVE int cw_verify(int width, int height, int model, const float* keypoints, const int32_t* offsets,
+                                   int num_images, const uint32_t* pairs, int num_pairs, const uint32_t* matches,
+                                   int seed) {
+  return Guard([&] {
+    InitLogging();
+    SetPRNGSeed(seed);
+    const Camera camera = InitialCamera(width, height, model);
+    TwoViewGeometryOptions geometry;
+    geometry.ransac_options.random_seed = seed;
+    std::vector<std::vector<Eigen::Vector2d>> points(num_images);
+    for (int i = 0; i < num_images; ++i) {
+      for (int k = offsets[i]; k < offsets[i + 1]; ++k) points[i].emplace_back(keypoints[6 * k], keypoints[6 * k + 1]);
+    }
+    g_ver_d.clear();
+    g_ver_u.clear();
+    size_t at = 0;
+    for (int p = 0; p < num_pairs; ++p) {
+      const uint32_t* pr = pairs + 5 * p;
+      FeatureMatches m(pr[4]);
+      for (uint32_t k = 0; k < pr[4]; ++k, ++at) {
+        m[k].point2D_idx1 = matches[2 * at];
+        m[k].point2D_idx2 = matches[2 * at + 1];
+      }
+      TwoViewGeometry tvg;
+      if (m.size() < static_cast<size_t>(geometry.min_num_inliers)) {
+        tvg.config = TwoViewGeometry::DEGENERATE;
+      } else {
+        tvg = EstimateTwoViewGeometry(camera, points[pr[0]], camera, points[pr[1]], m, geometry);
+      }
+      if (tvg.config == TwoViewGeometry::UNDEFINED) continue;
+      if (tvg.config == TwoViewGeometry::DEGENERATE ||
+          tvg.inlier_matches.size() < static_cast<size_t>(geometry.min_num_inliers)) {
+        tvg = TwoViewGeometry();
+        tvg.config = TwoViewGeometry::DEGENERATE;
+      }
+      PutGeometry(g_ver_d, g_ver_u, static_cast<int>(pr[2]), static_cast<int>(pr[3]), tvg);
+    }
+    return num_pairs;
+  });
+}
+
+EMSCRIPTEN_KEEPALIVE const double* cw_ver_d() { return g_ver_d.data(); }
+EMSCRIPTEN_KEEPALIVE int cw_ver_d_size() { return static_cast<int>(g_ver_d.size()); }
+EMSCRIPTEN_KEEPALIVE const uint32_t* cw_ver_u() { return g_ver_u.data(); }
+EMSCRIPTEN_KEEPALIVE int cw_ver_u_size() { return static_cast<int>(g_ver_u.size()); }
+
+/** Writes two-view geometries from cw_verify (tags = input indices) to the
+ *  mapping database; cw_map_run then skips its own verification. */
+EMSCRIPTEN_KEEPALIVE int cw_map_geometries(const double* d, int nd, const uint32_t* u) {
+  return Guard([&] {
+    Reader r{d};
+    size_t ui = 0;
+    int count = 0;
+    DatabaseTransaction transaction(g_db.get());
+    while (r.i < static_cast<size_t>(nd)) {
+      const int a = static_cast<int>(r.next()), b = static_cast<int>(r.next());
+      TwoViewGeometry g;
+      g.config = static_cast<int>(r.next());
+      g.tri_angle = r.next();
+      const int mask = static_cast<int>(r.next());
+      if (mask & 1) g.E = r.matrix();
+      if (mask & 2) g.F = r.matrix();
+      if (mask & 4) g.H = r.matrix();
+      if (mask & 8) {
+        const double qw = r.next(), qx = r.next(), qy = r.next(), qz = r.next();
+        const double tx = r.next(), ty = r.next(), tz = r.next();
+        g.cam2_from_cam1 = Rigid3d(Eigen::Quaterniond(qw, qx, qy, qz), Eigen::Vector3d(tx, ty, tz));
+      }
+      if (mask & 16) g.camera1 = r.camera();
+      if (mask & 32) g.camera2 = r.camera();
+      g.inlier_matches.resize(static_cast<size_t>(r.next()));
+      for (FeatureMatch& m : g.inlier_matches) {
+        m.point2D_idx1 = u[ui++];
+        m.point2D_idx2 = u[ui++];
+      }
+      g_db->WriteTwoViewGeometry(g_image_ids.at(a), g_image_ids.at(b), g);
+      ++count;
+    }
+    g_verified = true;
+    return count;
+  });
+}
+
 /** Geometric verification, view-graph calibration and the global mapper, all
  *  seeded with `seed`. Returns the number of registered images. */
 EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
@@ -159,7 +320,8 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     SetPRNGSeed(seed);
     Timer timer;
     timer.Start();
-    // `colmap geometric_verifier` on every matched pair
+    // `colmap geometric_verifier` on every matched pair (unless done in parallel)
+    if (!g_verified) {
     TwoViewGeometryOptions geometry;
     geometry.ransac_options.random_seed = seed;
     std::unordered_map<image_t, std::vector<Eigen::Vector2d>> points;
@@ -189,6 +351,7 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
       }
     }
     std::fprintf(stderr, "[colmap] geometric verification in %.1f s\n", timer.ElapsedSeconds());
+    }
     // `colmap view_graph_calibrator`, seeded (natively it is not)
     timer.Restart();
     ViewGraphCalibrationOptions calibration;

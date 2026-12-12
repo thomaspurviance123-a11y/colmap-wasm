@@ -30,7 +30,7 @@ const log = (s: string) => {
   logEl.scrollTop = logEl.scrollHeight;
 };
 
-const ORDER = ["frames", "features", "matching", "mapping", "done"];
+const ORDER = ["frames", "features", "matching", "verification", "mapping", "done"];
 
 /** Progress of `stage` (0–1); the mapper reports no steps, so it shows as busy. */
 function setStage(stage: string, frac: number) {
