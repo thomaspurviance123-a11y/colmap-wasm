@@ -58,7 +58,8 @@ std::vector<image_t> g_image_ids;  // by input index
 std::vector<double> g_poses;       // by input index: registered, R (row-major), t
 std::vector<double> g_points;      // x, y, z, error
 std::vector<int32_t> g_tracks;     // per point: length, then (input index, keypoint) pairs
-double g_camera_params[3];
+int g_camera_model_id = 0;
+std::vector<double> g_camera_params;  // the camera model's params, COLMAP order
 
 }  // namespace
 
@@ -95,13 +96,17 @@ EMSCRIPTEN_KEEPALIVE int cw_extract(const uint8_t* rgb, int width, int height) {
 EMSCRIPTEN_KEEPALIVE const float* cw_keypoints() { return g_keypoints.data(); }
 EMSCRIPTEN_KEEPALIVE const uint8_t* cw_descriptors() { return g_descriptors.data.data(); }
 
-/** New in-memory database with one SIMPLE_PINHOLE camera (focal 1.2 × max side,
- *  as `colmap feature_extractor`). */
-EMSCRIPTEN_KEEPALIVE int cw_map_begin(int width, int height) {
+/** New in-memory database with one shared camera (focal 1.2 × max side, as
+ *  `colmap feature_extractor`). `model`: 0 SIMPLE_PINHOLE, 1 SIMPLE_RADIAL,
+ *  2 RADIAL, 3 OPENCV. Distortion parameters start at 0 and are refined by the
+ *  global mapper's bundle adjustment. */
+EMSCRIPTEN_KEEPALIVE int cw_map_begin(int width, int height, int model) {
   return Guard([&] {
     InitLogging();
+    static const char* kModels[] = {"SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV"};
+    THROW_CHECK(model >= 0 && model < 4) << "unknown camera model " << model;
     g_db = Database::Open(":memory:");
-    g_camera = Camera::CreateFromModelName(kInvalidCameraId, "SIMPLE_PINHOLE",
+    g_camera = Camera::CreateFromModelName(kInvalidCameraId, kModels[model],
                                            1.2 * std::max(width, height), width, height);
     g_camera.camera_id = g_db->WriteCamera(g_camera);
     Rig rig;
@@ -209,9 +214,8 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
     std::unordered_map<image_t, int> index;
     for (size_t i = 0; i < g_image_ids.size(); ++i) index[g_image_ids[i]] = static_cast<int>(i);
     const Camera& cam = rec->Cameras().begin()->second;
-    g_camera_params[0] = cam.MeanFocalLength();
-    g_camera_params[1] = cam.PrincipalPointX();
-    g_camera_params[2] = cam.PrincipalPointY();
+    g_camera_model_id = static_cast<int>(cam.model_id);
+    g_camera_params = cam.params;
     int registered = 0;
     for (const image_t id : rec->RegImageIds()) {
       const Image& image = rec->Image(id);
@@ -236,7 +240,9 @@ EMSCRIPTEN_KEEPALIVE int cw_map_run(int seed) {
   });
 }
 
-EMSCRIPTEN_KEEPALIVE const double* cw_res_camera() { return g_camera_params; }
+EMSCRIPTEN_KEEPALIVE int cw_res_camera_model() { return g_camera_model_id; }
+EMSCRIPTEN_KEEPALIVE int cw_res_camera_num_params() { return static_cast<int>(g_camera_params.size()); }
+EMSCRIPTEN_KEEPALIVE const double* cw_res_camera() { return g_camera_params.data(); }
 EMSCRIPTEN_KEEPALIVE const double* cw_res_poses() { return g_poses.data(); }
 EMSCRIPTEN_KEEPALIVE int cw_res_num_points() { return static_cast<int>(g_points.size() / 4); }
 EMSCRIPTEN_KEEPALIVE const double* cw_res_points() { return g_points.data(); }

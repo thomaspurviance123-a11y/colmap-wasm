@@ -103,7 +103,7 @@ async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, 
 
 function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): MapMessage {
   forwardLogs = true;
-  check(m, m._cw_map_begin(req.width, req.height));
+  check(m, m._cw_map_begin(req.width, req.height, req.model));
   try {
     req.names.forEach((name, i) => {
       const kp = req.keypoints[i];
@@ -138,7 +138,8 @@ function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): Map
     return {
       kind: "model",
       registered,
-      camera: m.HEAPF64.slice(m._cw_res_camera() / 8, m._cw_res_camera() / 8 + 3),
+      cameraModel: m._cw_res_camera_model(),
+      camera: m.HEAPF64.slice(m._cw_res_camera() / 8, m._cw_res_camera() / 8 + m._cw_res_camera_num_params()),
       poses: m.HEAPF64.slice(m._cw_res_poses() / 8, m._cw_res_poses() / 8 + 13 * req.names.length),
       points: m.HEAPF64.slice(m._cw_res_points() / 8, m._cw_res_points() / 8 + 4 * nPts),
       tracks: m.HEAP32.slice(m._cw_res_tracks() / 4, m._cw_res_tracks() / 4 + m._cw_res_tracks_size()),

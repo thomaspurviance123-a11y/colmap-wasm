@@ -4,6 +4,8 @@ import { defineConfig } from "vite";
 // importing colmap-wasm would; its worker and .wasm resolve via import.meta.url.
 export default defineConfig({
   root: import.meta.dirname,
+  // e.g. "/colmap-wasm/" when served from GitHub Pages
+  base: process.env.SITE_BASE ?? "/",
   build: { outDir: "../site-dist", emptyOutDir: true, target: "es2022" },
   server: { port: 5180, fs: { allow: [".."] } },
 });

@@ -1,6 +1,6 @@
 import { zipSync } from "fflate";
-import { estimatePoses, exhaustivePairs, sequentialPairs, toColmapBinary, type EstimateResult } from "../dist/index.js";
-import { type Frame, framesFromImages, framesFromVideo } from "./frames.ts";
+import { estimatePoses, exhaustivePairs, sequentialPairs, toColmapBinary, type CameraModel, type EstimateResult } from "../dist/index.js";
+import { type Frame, framesFromImages, framesFromVideo, thumbsFromImages } from "./frames.ts";
 import { sampleOrbit } from "./sample.ts";
 import { Viewer } from "./viewer.ts";
 import "./style.css";
@@ -17,8 +17,11 @@ const viewer = new Viewer($<HTMLCanvasElement>("view"));
 const hasGpu = "gpu" in navigator;
 if (!hasGpu) $("gpu-warning").hidden = false;
 
-/** What the user gave: a video (sampled when running) or frames. */
-let source: { kind: "video"; file: File } | { kind: "frames"; frames: Frame[]; label: string } | null = null;
+/**
+ * What the user gave: a video or photos (both read when running, so the
+ * current settings always apply), or ready frames (the synthetic orbit).
+ */
+let source: { kind: "video"; file: File } | { kind: "images"; files: File[] } | { kind: "frames"; frames: Frame[]; label: string } | null = null;
 let result: EstimateResult | null = null;
 let busy = false;
 
@@ -70,15 +73,14 @@ async function take(files: File[]) {
     thumbs.replaceChildren();
   } else {
     const images = files.filter((f) => f.type.startsWith("image/"));
-    try {
-      info.textContent = "Reading frames…";
-      const frames = await framesFromImages(images, num("maxside"), () => {});
-      source = { kind: "frames", frames, label: `${frames.length} frames` };
-      info.textContent = `${frames.length} frames`;
-      showThumbs(frames);
-    } catch (e) {
+    if (!images.length) {
       source = null;
-      info.textContent = e instanceof Error ? e.message : String(e);
+      info.textContent = "No photos or video found in the selection.";
+    } else {
+      source = { kind: "images", files: images };
+      info.textContent = `${images.length} photos · read when you run`;
+      thumbs.replaceChildren();
+      thumbsFromImages(images).then((t) => source?.kind === "images" && source.files === images && showThumbs(t), () => {});
     }
   }
   refresh();
@@ -128,11 +130,19 @@ runBtn.onclick = async () => {
       setStage("frames", 0);
       frames = await framesFromVideo(source.file, Math.min(200, Math.max(12, num("frames"))), num("maxside"), (d, n) => setStage("frames", d / n));
       showThumbs(frames);
+    } else if (source.kind === "images") {
+      setStage("frames", 0);
+      const r = await framesFromImages(source.files, num("maxside"), (d, n) => setStage("frames", d / n));
+      frames = r.frames;
+      if (r.cropped.length) log(`${r.cropped.length} photo(s) had a different size and were center-cropped to ${r.size[0]}×${r.size[1]} (e.g. ${r.cropped[0]})`);
     } else frames = source.frames;
     const n = frames.length;
     const pairs = checked("ordered") ? sequentialPairs(n, { window: num("window"), loop: checked("loop") }) : exhaustivePairs(n);
     log(`${n} frames, ${pairs.length} pairs`);
+    const cameraModel = $<HTMLSelectElement>("model").value as CameraModel;
+    log(`camera model ${cameraModel}, max frame side ${num("maxside")} px`);
     result = await estimatePoses(frames, {
+      cameraModel,
       pairs,
       onProgress: (p) => setStage(p.stage, p.done / p.total),
       onLog: log,

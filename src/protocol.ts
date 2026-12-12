@@ -4,7 +4,7 @@ import type { Features, PairMatches } from "./types.ts";
 
 export type WorkerRequest =
   | { kind: "extract"; id: number; data: Blob; mask?: Blob }
-  | { kind: "map"; width: number; height: number; names: string[]; keypoints: Float32Array[]; matches: PairMatches[]; seed: number };
+  | { kind: "map"; width: number; height: number; model: number; names: string[]; keypoints: Float32Array[]; matches: PairMatches[]; seed: number };
 
 export interface FeaturesMessage extends Features {
   kind: "features";
@@ -14,7 +14,9 @@ export interface FeaturesMessage extends Features {
 export interface MapMessage {
   kind: "model";
   registered: number;
-  /** focal, cx, cy */
+  /** COLMAP model id of the estimated camera. */
+  cameraModel: number;
+  /** The camera's parameters in COLMAP order. */
   camera: Float64Array;
   /** Per input image: registered (0/1), R (row-major, world → camera), t. */
   poses: Float64Array;

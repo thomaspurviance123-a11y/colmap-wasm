@@ -65,11 +65,13 @@ writeFileSync(
   _cw_extract(rgb: number, width: number, height: number): number;
   _cw_keypoints(): number;
   _cw_descriptors(): number;
-  _cw_map_begin(width: number, height: number): number;
+  _cw_map_begin(width: number, height: number, model: number): number;
   _cw_map_image(name: number, keypoints: number, n: number): number;
   _cw_map_matches(a: number, b: number, matches: number, n: number): number;
   _cw_map_run(seed: number): number;
   _cw_res_camera(): number;
+  _cw_res_camera_model(): number;
+  _cw_res_camera_num_params(): number;
   _cw_res_poses(): number;
   _cw_res_num_points(): number;
   _cw_res_points(): number;

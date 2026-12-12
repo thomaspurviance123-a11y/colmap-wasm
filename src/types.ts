@@ -23,14 +23,23 @@ export interface PairMatches {
   ib: Uint32Array;
 }
 
-/** One SIMPLE_PINHOLE camera shared by all images. */
+/** Camera models the mapper can estimate (distortion is refined in bundle adjustment). */
+export type CameraModel = "SIMPLE_PINHOLE" | "SIMPLE_RADIAL" | "RADIAL" | "OPENCV";
+
+/** COLMAP model ids, as written to cameras.bin. */
+export const CAMERA_MODEL_IDS: Record<CameraModel, number> = { SIMPLE_PINHOLE: 0, SIMPLE_RADIAL: 2, RADIAL: 3, OPENCV: 4 };
+
+/** One camera shared by all images. */
 export interface Camera {
-  model: "SIMPLE_PINHOLE";
+  model: CameraModel;
   width: number;
   height: number;
+  /** Mean focal length in pixels. */
   focal: number;
   cx: number;
   cy: number;
+  /** All parameters in COLMAP order (e.g. RADIAL: f, cx, cy, k1, k2). */
+  params: number[];
 }
 
 export interface ImagePose {

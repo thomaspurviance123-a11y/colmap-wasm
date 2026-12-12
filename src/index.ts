@@ -4,4 +4,5 @@ export { SiftMatcher } from "./sift-matcher.ts";
 export type { SiftMatchOptions } from "./sift-matcher.ts";
 export { exhaustivePairs, sequentialPairs } from "./pairs.ts";
 export { toColmapBinary, quaternion } from "./colmap-files.ts";
+export { CAMERA_MODEL_IDS } from "./types.ts";
 export type * from "./types.ts";

@@ -2,6 +2,7 @@
 // written by `colmap model_converter --output_type BIN`. Every keypoint
 // becomes a POINTS2D entry, linked to its 3D point or −1.
 
+import { CAMERA_MODEL_IDS } from "./types.ts";
 import type { Features, Reconstruction } from "./types.ts";
 
 class Writer {
@@ -86,12 +87,12 @@ export function toColmapBinary(rec: Reconstruction, features: Features[]): Recor
   const cams = new Writer();
   cams.u64(1);
   cams.u32(1);
-  cams.i32(0); // SIMPLE_PINHOLE
-  cams.u64(rec.camera.width);
-  cams.u64(rec.camera.height);
-  cams.f64(rec.camera.focal);
-  cams.f64(rec.camera.cx);
-  cams.f64(rec.camera.cy);
+  const { camera } = rec;
+  const params = camera.params?.length ? camera.params : [camera.focal, camera.cx, camera.cy];
+  cams.i32(camera.params?.length ? CAMERA_MODEL_IDS[camera.model] : CAMERA_MODEL_IDS.SIMPLE_PINHOLE);
+  cams.u64(camera.width);
+  cams.u64(camera.height);
+  params.forEach((v) => cams.f64(v));
 
   // 3D point id (1-based) of each observed keypoint
   const pointOf = rec.images.map((_, i) => new Int32Array(features[i].count).fill(-1));

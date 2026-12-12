@@ -67,7 +67,15 @@
               <label class="row"><input id="ordered" type="checkbox" checked /> Ordered sequence (video frames)</label>
               <label class="row indent">Neighbours matched <input id="window" type="number" min="2" max="40" value="10" /></label>
               <label class="row indent"><input id="loop" type="checkbox" /> Closed orbit (360°)</label>
-              <label class="row">Max frame side <input id="maxside" type="number" min="480" max="3200" step="160" value="1280" /> px</label>
+              <label class="row">Max frame side <input id="maxside" type="number" min="480" max="3200" step="160" value="2400" /> px</label>
+              <label class="row">Lens distortion
+                <select id="model">
+                  <option value="RADIAL" selected>Normal (radial)</option>
+                  <option value="OPENCV">Strong (OpenCV)</option>
+                  <option value="SIMPLE_RADIAL">Light (simple radial)</option>
+                  <option value="SIMPLE_PINHOLE">None (undistorted photos)</option>
+                </select>
+              </label>
             </fieldset>
             <button id="run" class="btn primary wide" disabled>Estimate cameras</button>
             <div class="stages">

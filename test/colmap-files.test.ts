@@ -21,7 +21,7 @@ test("COLMAP binary files: counts and point links", () => {
   const f = (count: number): Features => ({ width: 100, height: 80, count, keypoints: new Float32Array(count * 6).map((_, i) => i), descriptors: new Uint8Array(count * 128), colors: new Uint8Array(count * 3) });
   const features = [f(3), f(2)];
   const rec: Reconstruction = {
-    camera: { model: "SIMPLE_PINHOLE", width: 100, height: 80, focal: 120, cx: 50, cy: 40 },
+    camera: { model: "SIMPLE_PINHOLE", width: 100, height: 80, focal: 120, cx: 50, cy: 40, params: [120, 50, 40] },
     images: [
       { name: "a.jpg", registered: true, R: rotation([0, 1, 0], 0), t: [0, 0, 0] },
       { name: "b.jpg", registered: true, R: rotation([0, 1, 0], 0.2), t: [1, 0, 0] },

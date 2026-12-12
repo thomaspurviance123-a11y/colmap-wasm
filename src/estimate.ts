@@ -5,7 +5,8 @@
 import { exhaustivePairs } from "./pairs.ts";
 import type { FeaturesMessage, MapMessage, WorkerMessage, WorkerRequest } from "./protocol.ts";
 import { SiftMatcher } from "./sift-matcher.ts";
-import type { Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
+import { CAMERA_MODEL_IDS } from "./types.ts";
+import type { CameraModel, Features, ImageInput, PairMatches, Progress, Reconstruction } from "./types.ts";
 
 const newWorker = () => new Worker(new URL("./worker.js", import.meta.url), { type: "module" });
 
@@ -81,7 +82,15 @@ export async function extractFeatures(images: ImageInput[], options: ExtractOpti
   return results;
 }
 
+/** Order of the `model` argument of the wasm `cw_map_begin`. */
+const WASM_MODELS: CameraModel[] = ["SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL", "OPENCV"];
+
 export interface MapOptions {
+  /**
+   * Shared camera model (default "RADIAL"). Pinhole only suits images that are
+   * already undistorted; real camera photos need a distortion model.
+   */
+  cameraModel?: CameraModel;
   /** Seed for every RANSAC and the mapper (default 0): the same input gives the same cameras. */
   seed?: number;
   /** COLMAP's log lines (verification, calibration and mapper stages). */
@@ -92,8 +101,7 @@ export interface MapOptions {
 /**
  * Geometric verification of the raw matches, view-graph calibration and the
  * global mapper (`colmap geometric_verifier` + `view_graph_calibrator` +
- * `global_mapper`). All images share one SIMPLE_PINHOLE camera, so they must
- * have the same size.
+ * `global_mapper`). All images share one camera, so they must have the same size.
  */
 export async function reconstruct(
   names: string[],
@@ -108,7 +116,7 @@ export async function reconstruct(
   try {
     r = await request<MapMessage>(
       w,
-      { kind: "map", width, height, names, keypoints: features.map((f) => f.keypoints), matches, seed: options.seed ?? 0 },
+      { kind: "map", width, height, model: WASM_MODELS.indexOf(options.cameraModel ?? "RADIAL"), names, keypoints: features.map((f) => f.keypoints), matches, seed: options.seed ?? 0 },
       options.onLog,
       options.signal,
     );
@@ -130,11 +138,18 @@ export async function reconstruct(
     const c = features[i0].colors.subarray(3 * k0, 3 * k0 + 3);
     points.push({ xyz: [r.points[4 * j], r.points[4 * j + 1], r.points[4 * j + 2]], color: [c[0], c[1], c[2]], error: r.points[4 * j + 3], track });
   }
-  const [focal, cx, cy] = r.camera;
-  return { camera: { model: "SIMPLE_PINHOLE", width, height, focal, cx, cy }, images, points };
+  const model = (Object.keys(CAMERA_MODEL_IDS) as CameraModel[]).find((k) => CAMERA_MODEL_IDS[k] === r.cameraModel) ?? "SIMPLE_PINHOLE";
+  const params = Array.from(r.camera);
+  // OPENCV has fx, fy, cx, cy; the others f, cx, cy.
+  const twoFocals = model === "OPENCV";
+  const focal = params.length ? (twoFocals ? (params[0] + params[1]) / 2 : params[0]) : 0;
+  const [cx, cy] = twoFocals ? [params[2] ?? width / 2, params[3] ?? height / 2] : [params[1] ?? width / 2, params[2] ?? height / 2];
+  return { camera: { model, width, height, focal, cx, cy, params }, images, points };
 }
 
 export interface EstimateOptions {
+  /** Shared camera model (default "RADIAL"), see `MapOptions.cameraModel`. */
+  cameraModel?: CameraModel;
   /** Image pairs to match (default: all pairs; see `sequentialPairs` for video frames). */
   pairs?: [number, number][];
   masks?: (Blob | null | undefined)[];
@@ -181,7 +196,7 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
   if (signal?.aborted) throw aborted();
   const t2 = performance.now();
   onProgress?.({ stage: "mapping", done: 0, total: 1 });
-  const reconstruction = await reconstruct(names, features, matches, { seed: options.seed, onLog: options.onLog, signal });
+  const reconstruction = await reconstruct(names, features, matches, { cameraModel: options.cameraModel, seed: options.seed, onLog: options.onLog, signal });
   onProgress?.({ stage: "mapping", done: 1, total: 1 });
   return { reconstruction, features, matches, timings: { features: t1 - t0, matching: t2 - t1, mapping: performance.now() - t2 } };
 }
