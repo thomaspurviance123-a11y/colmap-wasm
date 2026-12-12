@@ -1,0 +1,55 @@
+name: Demo site (GitHub Pages)
+
+on:
+  push:
+    branches: [viewerstudio]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - id: wasm
+        uses: actions/cache/restore@v4
+        with:
+          path: wasm
+          key: wasm-${{ hashFiles('scripts/build-wasm.mjs', 'native/**') }}
+      - if: steps.wasm.outputs.cache-hit != 'true'
+        run: sudo apt-get install -y --no-install-recommends libboost-dev && npm run build:wasm
+      - if: steps.wasm.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: wasm
+          key: ${{ steps.wasm.outputs.cache-primary-key }}
+      - run: npm run build
+      - run: npx vite build --config site/vite.config.ts
+        env:
+          SITE_BASE: /colmap-wasm/
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site-dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4
