@@ -61,6 +61,8 @@ export interface ExtractOptions {
   /** Parallel workers (default: `defaultWorkers()`). */
   workers?: number;
   onProgress?: (done: number, total: number) => void;
+  /** Each image's features as soon as they are found (index in `images`). */
+  onFeatures?: (index: number, features: Features) => void;
   signal?: AbortSignal;
 }
 
@@ -79,6 +81,7 @@ export async function extractFeatures(images: ImageInput[], options: ExtractOpti
           const m = await request<FeaturesMessage>(w, { kind: "extract", id, data: imageData(images[id]), mask: masks?.[id] ?? undefined }, undefined, signal);
           const { kind: _k, id: _i, ...features } = m;
           results[id] = features;
+          options.onFeatures?.(id, features);
           onProgress?.(++done, images.length);
         }
       }),
@@ -267,6 +270,8 @@ export interface EstimateOptions {
   cameraModel?: CameraModel;
   /** See `MapOptions.onPreview`. */
   onPreview?: MapOptions["onPreview"];
+  /** See `ExtractOptions.onFeatures`. */
+  onFeatures?: ExtractOptions["onFeatures"];
   /** Image pairs to match (default: all pairs; see `sequentialPairs` for video frames). */
   pairs?: [number, number][];
   masks?: (Blob | null | undefined)[];
@@ -295,6 +300,7 @@ export async function estimatePoses(images: ImageInput[], options: EstimateOptio
     masks: options.masks,
     workers: options.workers,
     signal,
+    onFeatures: options.onFeatures,
     onProgress: (done, total) => onProgress?.({ stage: "features", done, total }),
   });
   const t1 = performance.now();
