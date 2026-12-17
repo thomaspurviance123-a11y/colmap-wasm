@@ -133,6 +133,9 @@ struct Reader {
 // worker posts it to the page right away (the page runs on another thread).
 EM_JS(void, cw_js_preview, (int stage, const double* poses, int num_poses, const float* points, int num_points), {
   if (Module.onPreview) {
+    // Pointers above 2 GB arrive as negative numbers: read them as unsigned.
+    poses >>>= 0;
+    points >>>= 0;
     Module.onPreview(stage, HEAPF64.slice(poses / 8, poses / 8 + 13 * num_poses),
                      HEAPF32.slice(points / 4, points / 4 + 6 * num_points));
   }

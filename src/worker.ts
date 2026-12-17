@@ -35,7 +35,7 @@ const module: Promise<ColmapModule> = createModule({
 });
 
 function check(m: ColmapModule, r: number) {
-  if (r < 0) throw new Error(m.UTF8ToString(m._cw_error()));
+  if (r < 0) throw new Error(m.UTF8ToString(u32(m._cw_error())));
   return r;
 }
 
@@ -48,6 +48,13 @@ async function pixels(data: Blob, width?: number, height?: number) {
   bmp.close();
   return { data: ctx.getImageData(0, 0, W, H).data, W, H };
 }
+
+/**
+ * The wasm memory can grow to 4 GB (SIFT on 3200 px images needs over 2 GB). Pointers above
+ * 2 GB come back from wasm exports as negative numbers: read them as unsigned, or keypoints
+ * and descriptors are read from the wrong place (no matches at all).
+ */
+const u32 = (p: number) => p >>> 0;
 
 async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, id: number): Promise<FeaturesMessage> {
   const full = await pixels(data);
@@ -69,8 +76,8 @@ async function extract(m: ColmapModule, data: Blob, maskData: Blob | undefined, 
   } finally {
     m._free(ptr);
   }
-  const kp = m.HEAPF32.slice(m._cw_keypoints() / 4, m._cw_keypoints() / 4 + n * 6);
-  const desc = m.HEAPU8.slice(m._cw_descriptors(), m._cw_descriptors() + n * 128);
+  const kp = m.HEAPF32.slice(u32(m._cw_keypoints()) / 4, u32(m._cw_keypoints()) / 4 + n * 6);
+  const desc = m.HEAPU8.slice(u32(m._cw_descriptors()), u32(m._cw_descriptors()) + n * 128);
   if (s < 1) {
     const sx = W / img.W, sy = H / img.H;
     for (let i = 0; i < n; i++) {
@@ -133,8 +140,8 @@ function verify(m: ColmapModule, req: Extract<WorkerRequest, { kind: "verify" }>
     check(m, m._cw_verify(req.width, req.height, req.model, ptrs[0], ptrs[1], req.keypoints.length, ptrs[2], req.matches.length, ptrs[3], req.seed, ptrs[4], req.camera?.length ?? 0));
     return {
       kind: "verified",
-      d: m.HEAPF64.slice(m._cw_ver_d() / 8, m._cw_ver_d() / 8 + m._cw_ver_d_size()),
-      u: m.HEAPU32.slice(m._cw_ver_u() / 4, m._cw_ver_u() / 4 + m._cw_ver_u_size()),
+      d: m.HEAPF64.slice(u32(m._cw_ver_d()) / 8, u32(m._cw_ver_d()) / 8 + m._cw_ver_d_size()),
+      u: m.HEAPU32.slice(u32(m._cw_ver_u()) / 4, u32(m._cw_ver_u()) / 4 + m._cw_ver_u_size()),
     };
   } finally {
     ptrs.forEach((p) => m._free(p));
@@ -191,8 +198,8 @@ function map(m: ColmapModule, req: Extract<WorkerRequest, { kind: "map" }>): Map
       keep = true;
       return {
         kind: "calibrated",
-        pairs: m.HEAPU32.slice(m._cw_cal_pairs() / 4, m._cw_cal_pairs() / 4 + 2 * n),
-        camera: m.HEAPF64.slice(m._cw_cal_camera() / 8, m._cw_cal_camera() / 8 + m._cw_cal_camera_size()),
+        pairs: m.HEAPU32.slice(u32(m._cw_cal_pairs()) / 4, u32(m._cw_cal_pairs()) / 4 + 2 * n),
+        camera: m.HEAPF64.slice(u32(m._cw_cal_camera()) / 8, u32(m._cw_cal_camera()) / 8 + m._cw_cal_camera_size()),
       };
     }
     return run(m, req.seed, req.names.length);
@@ -224,10 +231,10 @@ function run(m: ColmapModule, seed: number, numImages: number): MapMessage {
     kind: "model",
     registered,
     cameraModel: m._cw_res_camera_model(),
-    camera: m.HEAPF64.slice(m._cw_res_camera() / 8, m._cw_res_camera() / 8 + m._cw_res_camera_num_params()),
-    poses: m.HEAPF64.slice(m._cw_res_poses() / 8, m._cw_res_poses() / 8 + 13 * numImages),
-    points: m.HEAPF64.slice(m._cw_res_points() / 8, m._cw_res_points() / 8 + 4 * nPts),
-    tracks: m.HEAP32.slice(m._cw_res_tracks() / 4, m._cw_res_tracks() / 4 + m._cw_res_tracks_size()),
+    camera: m.HEAPF64.slice(u32(m._cw_res_camera()) / 8, u32(m._cw_res_camera()) / 8 + m._cw_res_camera_num_params()),
+    poses: m.HEAPF64.slice(u32(m._cw_res_poses()) / 8, u32(m._cw_res_poses()) / 8 + 13 * numImages),
+    points: m.HEAPF64.slice(u32(m._cw_res_points()) / 8, u32(m._cw_res_points()) / 8 + 4 * nPts),
+    tracks: m.HEAP32.slice(u32(m._cw_res_tracks()) / 4, u32(m._cw_res_tracks()) / 4 + m._cw_res_tracks_size()),
   };
 }
 
